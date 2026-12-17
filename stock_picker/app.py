@@ -418,6 +418,73 @@ def streaks(
         raise HTTPException(500, f"连板梯队计算失败：{exc}") from exc
 
 
+@app.get("/api/bias_stats")
+def bias_stats(
+    window: int = Query(250, ge=5, le=500, description="成本均线窗口（交易日）"),
+    date: Optional[str] = Query(None, description="锚点交易日 YYYY-MM-DD；留空 = 最新"),
+    markets: Optional[str] = Query(None, description="逗号分隔：sh,sz,bj；留空 = 全部"),
+    boards: Optional[str] = Query(None, description="逗号分隔：主板,创业板,科创板,北交所；留空 = 全部"),
+    exclude_st: bool = Query(True),
+    max_rows: int = Query(6000, ge=1, le=6000, description="明细行数上限（统计不受影响）"),
+) -> Dict[str, Any]:
+    """全市场「真实乖离度」区间统计：区间分布 + 平均值（前复权口径）。
+
+    乖离度的成本均线用**成交额加权 + 前复权**（与 K 线抽屉的「偏离度」附图
+    同一个公式），所以跨除权日不会出现假跳空。锚点日停牌、窗口内不足 N 根的
+    新股不入样本，两者都在 ``universe`` 里单独报数。
+    """
+    params: Dict[str, Any] = {
+        "window": window,
+        "date": date,
+        "exclude_st": exclude_st,
+        "max_rows": max_rows,
+    }
+    # ⚠️ 必须区分「未传」与「传了空串」：``if boards:`` 会把空串当未传 →
+    # 静默回退成全市场，界面上看着条件收紧、结果反而变多。用 ``is not None``。
+    if markets is not None:
+        params["markets"] = [s.strip() for s in markets.split(",") if s.strip()]
+    if boards is not None:
+        params["boards"] = [s.strip() for s in boards.split(",") if s.strip()]
+    try:
+        return service.bias_stats(params)
+    except Exception as exc:
+        raise HTTPException(500, f"乖离度统计失败：{exc}") from exc
+
+
+@app.get("/api/sentiment")
+def sentiment(
+    date: Optional[str] = Query(None, description="统计交易日 YYYY-MM-DD；留空 = 最新"),
+    days: int = Query(20, ge=5, le=60, description="情绪趋势回看的交易日数（含统计日）"),
+    cycle_days: int = Query(120, ge=20, le=250,
+                            description="情绪周期走势图回看的交易日数（含统计日）"),
+    markets: Optional[str] = Query(None, description="逗号分隔：sh,sz,bj；留空 = 全部"),
+    boards: Optional[str] = Query(None, description="逗号分隔：主板,创业板,科创板,北交所；留空 = 全部"),
+    exclude_st: bool = Query(False, description="剔除名称带 ST / 退市的标的"),
+    st_limit: bool = Query(False, description="主板 ST 按 5% 涨跌幅判定（默认关，同连板梯队）"),
+) -> Dict[str, Any]:
+    """市场情绪统计：涨停 / 跌停家数、炸板率、昨涨停今日溢价率、最高板与板块分布。
+
+    涨跌停判定与 ``/api/streaks`` 同一套口径（见 ``limits.py``）。除当日横截面外，
+    还返回「昨日涨停股今日表现」分组统计与明细、以及最近 ``days`` 个交易日的情绪趋势。
+    """
+    params: Dict[str, Any] = {
+        "date": date,
+        "days": days,
+        "cycle_days": cycle_days,
+        "exclude_st": exclude_st,
+        "st_limit": st_limit,
+    }
+    # 区分「未传」与「传了空串」：空串应报错而不是静默回退全市场（同 /api/bias_stats）
+    if markets is not None:
+        params["markets"] = [s.strip() for s in markets.split(",") if s.strip()]
+    if boards is not None:
+        params["boards"] = [s.strip() for s in boards.split(",") if s.strip()]
+    try:
+        return service.sentiment(params)
+    except Exception as exc:
+        raise HTTPException(500, f"情绪统计失败：{exc}") from exc
+
+
 @app.get("/api/kline/{code}")
 def kline(
     code: str,

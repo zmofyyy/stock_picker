@@ -70,6 +70,23 @@ const state = {
   streakSort: { key: 'streak', dir: 'desc' },
   streakChart: null,        // ECharts 实例
 
+  /* ---- 乖离统计（全市场横截面） ---- */
+  bias: null,               // 最近一次 /api/bias_stats 的完整返回
+  biasRows: [],             // 个股明细（后端已按乖离度降序、已截断）
+  biasBasis: 'ma',          // 口径：'ma' 标准 BIAS / 'close' 附图口径（只换展示，不重算）
+  biasSort: { key: 'bias', dir: 'desc' },
+  biasChart: null,          // ECharts 实例
+
+  /* ---- 情绪统计（涨停/跌停/炸板/昨涨停溢价/最高板与板块） ---- */
+  sentiment: null,          // 最近一次 /api/sentiment 的完整返回
+  stRows: [],               // 今日涨停明细
+  stYdayRows: [],           // 昨日涨停今日表现明细（后端已按收盘溢价降序）
+  stSort: { key: 'streak', dir: 'desc' },
+  stYdaySort: { key: 'close_prem', dir: 'desc' },
+  stTrendChart: null,       // ECharts 实例
+  stCycleChart: null,       // 情绪周期走势折线图实例
+  stCycleDays: 120,         // 走势图回看交易日数（60 / 120 / 250）
+
   /* ---- 板块交集（二级行业 ∩ 概念） ---- */
   industriesCounts: [],     // 二级行业静态成员数 [{l2, n}]（已按 n 降序）
   ixInd: [],                // 已选二级行业（多选即并集）
@@ -172,6 +189,54 @@ const INTERSECT_SORT_COLS = {
   board:         { type: 'text', get: (r) => r.board || '' },
 };
 const IX_DEFAULT_SORT = { key: 'amount_yi', dir: 'desc' };
+
+/* 乖离统计明细表的可排序列。「乖离度」列的取值随口径 tab 切换（不重新请求） */
+const BIAS_SORT_COLS = {
+  code:          { type: 'text', get: (r) => r.symbol || r.code },
+  name:          { type: 'text', get: (r) => r.name || '' },
+  industry_l2:   { type: 'text', get: (r) => r.industry_l2 || '' },
+  board:         { type: 'text', get: (r) => r.board || '' },
+  close:         { type: 'num',  get: (r) => r.close },
+  ma:            { type: 'num',  get: (r) => r.ma },
+  bias:          { type: 'num',  get: (r) => (state.biasBasis === 'close' ? r.bias_close : r.bias) },
+  pct_window:    { type: 'num',  get: (r) => r.pct_window },
+  amount_yi:     { type: 'num',  get: (r) => r.amount_yi },
+  float_mcap_yi: { type: 'num',  get: (r) => r.float_mcap_yi },
+};
+const BIAS_DEFAULT_SORT = { key: 'bias', dir: 'desc' };
+
+/* 情绪统计：今日涨停明细 / 昨日涨停今日表现明细 的可排序列 */
+const ST_SORT_COLS = {
+  streak:        { type: 'num',  get: (r) => r.streak },
+  code:          { type: 'text', get: (r) => r.symbol || r.code },
+  name:          { type: 'text', get: (r) => r.name || '' },
+  seal:          { type: 'text', get: (r) => r.seal || '' },
+  industry_l2:   { type: 'text', get: (r) => r.industry_l2 || '' },
+  concept_n:     { type: 'num',  get: (r) => r.concept_n },
+  close:         { type: 'num',  get: (r) => r.close },
+  pct_change:    { type: 'num',  get: (r) => r.pct_change },
+  amount_yi:     { type: 'num',  get: (r) => r.amount_yi },
+  float_mcap_yi: { type: 'num',  get: (r) => r.float_mcap_yi },
+  limit_rate:    { type: 'text', get: (r) => r.limit_rate || '' },
+  board:         { type: 'text', get: (r) => r.board || '' },
+};
+const ST_DEFAULT_SORT = { key: 'streak', dir: 'desc' };
+
+const ST_YDAY_SORT_COLS = {
+  code:         { type: 'text', get: (r) => r.symbol || r.code },
+  name:         { type: 'text', get: (r) => r.name || '' },
+  yday_streak:  { type: 'num',  get: (r) => r.yday_streak },
+  yday_seal:    { type: 'text', get: (r) => r.yday_seal || '' },
+  industry_l2:  { type: 'text', get: (r) => r.industry_l2 || '' },
+  yday_close:   { type: 'num',  get: (r) => r.yday_close },
+  today_open:   { type: 'num',  get: (r) => r.today_open },
+  open_prem:    { type: 'num',  get: (r) => r.open_prem },
+  today_close:  { type: 'num',  get: (r) => r.today_close },
+  close_prem:   { type: 'num',  get: (r) => r.close_prem },
+  today_state:  { type: 'text', get: (r) => r.today_state || '' },
+  amount_yi:    { type: 'num',  get: (r) => r.amount_yi },
+};
+const ST_YDAY_DEFAULT_SORT = { key: 'close_prem', dir: 'desc' };
 
 /* 概念有 269 个：无搜索词时只渲染前这么多个（按成员数降序），
    一次铺 269 个按钮既难找也拖慢渲染，搜一下就能拿到其余全部。 */
@@ -3650,6 +3715,1019 @@ function bindWatchBlock() {
 }
 
 /* ------------------------------------------------------------------ */
+/* 乖离统计（全市场横截面）                                            */
+/* ------------------------------------------------------------------ */
+/* 问的是「整个市场现在离 250 日成本有多远」，不是「哪只票放量了」。
+   成本均线一律走**前复权 + 成交额加权**（与抽屉里的偏离度附图同一条公式），
+   否则跨除权日的乖离度会出现假跳空。两个口径（÷均线 / ÷收盘）后端一次算完，
+   切 tab 只换展示，不重新请求。 */
+
+function biasBasis() {
+  return state.biasBasis === 'close' ? 'close' : 'ma';
+}
+
+/* 当前口径下的一行乖离值 */
+function biasVal(r) {
+  const v = biasBasis() === 'close' ? r.bias_close : r.bias;
+  return v === null || v === undefined ? null : Number(v);
+}
+
+/* 百分点格式化：null →「—」，避免出现「-%」这种半截输出 */
+const pctv = (v, d = 2) => (v === null || v === undefined ? '—' : Number(v).toFixed(d) + '%');
+
+function biasParams() {
+  const boards = Array.from(document.querySelectorAll('.bsBd:checked')).map((o) => o.value);
+  if (!boards.length) { toast('请至少选择一个板块', 'warn'); return null; }
+  const q = new URLSearchParams();
+  q.set('window', String(Math.max(5, Math.min(500, Number($('#bsWindow').value) || 250))));
+  q.set('exclude_st', $('#bsExcludeSt').checked ? 'true' : 'false');
+  q.set('max_rows', String(Number($('#bsMaxRows').value) || 6000));
+  q.set('boards', boards.join(','));
+  const date = $('#bsDate').value;
+  if (date) q.set('date', date);
+  return q.toString();
+}
+
+async function loadBias() {
+  const q = biasParams();
+  if (!q) return;
+  // 日期边界只在有交易日历时收紧一次（区间统计允许看任意历史交易日）
+  const di = $('#bsDate');
+  if (!di.min && state.tradeDates && state.tradeDates.length) {
+    di.min = state.tradeDates[0];
+    di.max = state.tradeDates[state.tradeDates.length - 1];
+  }
+  const btn = $('#btnBias');
+  btn.disabled = true;
+  btn.textContent = '统计中…';
+  try {
+    const d = await api('/api/bias_stats?' + q);
+    if (!d.ok) {
+      toast('统计失败：' + (d.reason || '未知原因'), 'err');
+      if (d.date_out_of_range && d.date_min) {
+        $('#bsDate').value = '';
+        $('#bsDate').min = d.date_min;
+        $('#bsDate').max = d.date_max;
+      }
+      return;
+    }
+    state.bias = d;
+    state.biasRows = d.rows || [];
+    $('#biasConditions').innerHTML =
+      (d.conditions || []).map((c) => `<li>${esc(c)}</li>`).join('')
+      + (d.warnings || []).map((w) => `<li class="warn">⚠ ${esc(w)}</li>`).join('');
+    // 表头跟随窗口与口径
+    const win = d.window || 250;
+    $('#biasMaHead').dataset.label = `MA${win}`;
+    $('#biasMaHead').textContent = `MA${win}`;
+    $('#biasHead').dataset.label = biasBasis() === 'close' ? '乖离度(÷收盘)' : '乖离度';
+    $('#biasHead').textContent = $('#biasHead').dataset.label;
+    renderBiasKpi(d);
+    renderBiasChart(d);
+    renderBiasHist(d);
+    renderBiasBoard(d);
+    paintSortHeaders('#biasTable', state.biasSort);
+    updateBiasSortUI();
+    renderBiasTable();
+    const m = d.metrics || {};
+    toast(`${d.date} · 样本 ${m.n} 只 · 平均乖离 ${fmt(m.mean, 2)}% · ${d.elapsed}s`, 'ok');
+  } catch (e) {
+    toast('统计失败：' + e.message, 'err');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '统计';
+  }
+}
+
+function renderBiasKpi(d) {
+  const m = (biasBasis() === 'close' ? d.metrics_close : d.metrics) || {};
+  $('#biasKpiCard').hidden = false;
+  const signCls = (v) => (v == null ? '' : (v >= 0 ? 'hot' : 'cool'));
+  const pct = (v) => (v == null ? '—' : (v * 100).toFixed(1) + '%');
+  // 4 张就够了：1440 宽下 6 张会把「p25 ~ p75」这类区间值挤成两行
+  const items = [
+    { k: `平均乖离度 · ${d.date}`, v: pctv(m.mean), cls: signCls(m.mean),
+      s: `中位数 ${pctv(m.median)} · 标准差 ${pctv(m.std)}` },
+    { k: '成交额加权平均', v: pctv(m.weighted_mean), cls: signCls(m.weighted_mean),
+      s: '大市值股权重更高，与简单平均并列给出' },
+    { k: '正 / 负乖离占比', v: `${pct(m.pos_ratio)} / ${pct(m.neg_ratio)}`, cls: '',
+      s: `> +20%：${pct(m.over20_ratio)} · < −20%：${pct(m.under20_ratio)}` },
+    { k: '分位 · p25 ~ p75', v: `${pctv(m.p25, 1)} ~ ${pctv(m.p75, 1)}`, cls: '',
+      s: `p10 ${pctv(m.p10, 1)} · p90 ${pctv(m.p90, 1)}` },
+  ];
+  $('#biasKpi').innerHTML = items.map((it) => `
+    <div class="kpi ${it.cls}">
+      <div class="k">${esc(it.k)}</div>
+      <div class="v">${esc(it.v)}</div>
+      <div class="s">${esc(it.s)}</div>
+    </div>`).join('');
+}
+
+function renderBiasChart(d) {
+  const hist = (biasBasis() === 'close' ? d.hist_close : d.hist) || [];
+  const card = $('#biasChartCard');
+  if (!hist.length) { card.hidden = true; return; }
+  card.hidden = false;
+  const el = $('#biasChart');
+  if (!state.biasChart) state.biasChart = echarts.init(el);
+  const chart = state.biasChart;
+  const total = hist.reduce((a, b) => a + b.n, 0);
+  chart.setOption({
+    grid: { left: 56, right: 24, top: 28, bottom: 74 },
+    tooltip: {
+      trigger: 'axis', axisPointer: { type: 'shadow' },
+      backgroundColor: C.glass, borderColor: C.line,
+      textStyle: { color: C.text, fontSize: 12 },
+      formatter: (ps) => {
+        const h = hist[ps[0].dataIndex];
+        const p = total ? ((h.n / total) * 100).toFixed(1) : '0';
+        return `${esc(h.label)}<br/>${h.n} 只（占 ${p}%）<br/>成交额 ${fmt(h.amount_yi, 1)} 亿`;
+      },
+    },
+    xAxis: {
+      type: 'category',
+      data: hist.map((h) => h.label),
+      axisLine: { lineStyle: { color: C.line } },
+      axisTick: { show: false },
+      axisLabel: { color: C.text2, fontSize: 10, rotate: 38, interval: 0 },
+    },
+    yAxis: {
+      type: 'value', name: '只数',
+      nameTextStyle: { color: C.muted, fontSize: 11 },
+      splitLine: { lineStyle: { color: C.grid } },
+      axisLabel: { color: C.text2, fontSize: 11 },
+      minInterval: 1,
+    },
+    series: [{
+      type: 'bar',
+      data: hist.map((h) => ({
+        value: h.n,
+        itemStyle: {
+          // 区间边界都落在 0 上，不会跨零：上界 ≤ 0 即负乖离（绿）
+          color: (h.hi !== null && h.hi <= 0) ? DOWN : UP,
+          borderRadius: [3, 3, 0, 0],
+        },
+      })),
+      barMaxWidth: 34,
+      label: {
+        show: true, position: 'top', color: C.text, fontSize: 10,
+        formatter: (p) => (p.value ? p.value : ''),
+      },
+    }],
+  }, true);
+  chart.resize();
+  setTimeout(() => chart.resize(), 60);
+  const mm = (biasBasis() === 'close' ? d.metrics_close : d.metrics) || {};
+  const uu = d.universe || {};
+  $('#biasChartMeta').textContent =
+    `${d.date} · 窗口 ${d.window} 根 · 合计 ${total} 只（全池 ${uu.total}，停牌 ${uu.not_on_anchor}，`
+    + `窗口不足 ${uu.insufficient}）· 极值 ${pctv(mm.min, 1)} ~ ${pctv(mm.max, 1)} · `
+    + (biasBasis() === 'close' ? '÷收盘（附图口径）' : '÷均线（标准 BIAS）');
+}
+
+function renderBiasHist(d) {
+  const hist = (biasBasis() === 'close' ? d.hist_close : d.hist) || [];
+  const card = $('#biasHistCard');
+  const tb = $('#biasHistTable tbody');
+  if (!hist.length) { card.hidden = true; tb.innerHTML = ''; return; }
+  card.hidden = false;
+  const maxN = Math.max(1, ...hist.map((h) => h.n));
+  tb.innerHTML = hist.map((h) => {
+    const w = Math.max(h.n ? 2 : 0, Math.round((h.n / maxN) * 100));
+    const neg = h.hi !== null && h.hi <= 0;
+    return `
+    <tr>
+      <td>${esc(h.label)}</td>
+      <td class="num"><b>${h.n}</b></td>
+      <td class="num">${(h.ratio * 100).toFixed(1)}%</td>
+      <td class="num">${fmt(h.amount_yi, 1)}</td>
+      <td class="bias-share-col">
+        <span class="bias-bar${neg ? ' neg' : ' pos'}"><i style="width:${w}%"></i></span>
+      </td>
+    </tr>`;
+  }).join('');
+  $('#biasHistMeta').textContent =
+    `共 ${hist.reduce((a, b) => a + b.n, 0)} 只 · 区间左闭右开，首尾开口`;
+}
+
+function renderBiasBoard(d) {
+  const list = d.board_summary || [];
+  const card = $('#biasBoardCard');
+  const tb = $('#biasBoardTable tbody');
+  if (!list.length) { card.hidden = true; tb.innerHTML = ''; return; }
+  card.hidden = false;
+  tb.innerHTML = list.map((b) => `
+    <tr>
+      <td>${esc(b.board)}</td>
+      <td class="num">${b.n}</td>
+      <td class="num ${pctClass(b.mean)}">${pctv(b.mean)}</td>
+      <td class="num ${pctClass(b.median)}">${pctv(b.median)}</td>
+      <td class="num">${(b.pos_ratio * 100).toFixed(1)}%</td>
+      <td class="num">${fmt(b.amount_yi, 1)}</td>
+    </tr>`).join('');
+  const best = list.slice().sort((a, b) => b.median - a.median)[0];
+  $('#biasBoardMeta').textContent =
+    `中位数最高的板块：${best.board}（${pctv(best.median)}）· 口径同上`;
+}
+
+function renderBiasTable() {
+  const tb = $('#biasTable tbody');
+  if (!tb) return;
+  const rows = state.biasRows;
+  if (!rows.length) {
+    tb.innerHTML = '<tr><td colspan="10" class="empty">暂无数据，点「统计」开始</td></tr>';
+    $('#biasMeta').textContent = '';
+    return;
+  }
+  const order = orderBy(rows, state.biasSort, BIAS_SORT_COLS);
+  // 全市场 5000+ 行，DOM 只铺前 3000 行（排序仍对全部样本生效）
+  const LIMIT = 3000;
+  const shown = order.length > LIMIT ? order.slice(0, LIMIT) : order;
+  tb.innerHTML = shown.map((i) => {
+    const r = rows[i];
+    const v = biasVal(r);
+    return `
+    <tr class="clickable" data-code="${esc(r.code)}">
+      <td class="code">${esc(r.symbol)}</td>
+      <td><b>${esc(r.name)}</b>${r.is_st ? ' <span class="muted">ST</span>' : ''}</td>
+      <td><span class="ind">${esc(r.industry_l2 || '—')}</span></td>
+      <td>${esc(r.board)}</td>
+      <td class="num">${fmt(r.close, 2)}</td>
+      <td class="num">${fmt(r.ma, 2)}</td>
+      <td class="num ${pctClass(v)}"><b>${pctv(v)}</b></td>
+      <td class="num ${pctClass(r.pct_window)}">${pctv(r.pct_window, 1)}</td>
+      <td class="num">${fmt(r.amount_yi, 2)}</td>
+      <td class="num">${fmt(r.float_mcap_yi, 1)}</td>
+    </tr>`;
+  }).join('');
+  const d = state.bias || {};
+  if (d.truncated) {
+    $('#biasMeta').textContent =
+      `${rows.length} / 全部 ${d.rows_count} 只（后端只回传前 ${rows.length} 只，调大「最多明细」可看全；分布与平均按全部样本算）`;
+  } else if (rows.length > shown.length) {
+    $('#biasMeta').textContent =
+      `显示前 ${shown.length} / 共 ${rows.length} 只（排序对全部样本生效；分布与平均按全部样本算）`;
+  } else {
+    $('#biasMeta').textContent = `${rows.length} 只（排序对全部样本生效）`;
+  }
+}
+
+function updateBiasSortUI() {
+  const el = $('#biasSortHint');
+  if (!el) return;
+  const th = document.querySelector(`#biasTable thead th[data-sort="${state.biasSort.key}"]`);
+  const label = th ? (th.dataset.label || state.biasSort.key) : state.biasSort.key;
+  const dir = state.biasSort.dir === 'desc' ? '降序' : '升序';
+  el.textContent = `点行看 K 线 · 排序：${label} ${dir}`;
+  const btn = $('#biasSortReset');
+  if (btn) btn.hidden = state.biasSort.key === 'bias' && state.biasSort.dir === 'desc';
+}
+
+/* 明细行没有「计划买入价」这类字段，进抽屉前补一份默认值，
+   这样 K 线、概念、加入计划/追踪都能照常用（与连板梯队同一套做法）。 */
+function openBiasDrawer(r) {
+  const sellP = (Number($('#fSellProfit').value) || 4.5) / 100;
+  openDrawer({
+    ...r,
+    signal_date: r.date,
+    buy_price: r.close,
+    sell_price: Number((r.close * (1 + sellP)).toFixed(2)),
+    vol_ratio: null,
+    ma_volume: null,
+    volume: null,
+  });
+}
+
+function exportBiasCsv() {
+  const rows = state.biasRows;
+  if (!rows.length) { toast('没有可导出的结果', 'warn'); return; }
+  const basis = biasBasis() === 'close' ? 'bias_close' : 'bias';
+  const head = ['代码', '名称', '板块', '一级行业', '二级行业', '三级行业', '交易日',
+    '收盘价', `MA${state.bias ? state.bias.window : ''}`, '乖离度', '乖离度(÷收盘)',
+    '窗口涨幅(%)', '成交额(亿)', '流通市值(亿)'];
+  const cols = ['symbol', 'name', 'board', 'industry_l1', 'industry_l2', 'industry_l3',
+    'date', 'close', 'ma', basis, 'bias_close', 'pct_window', 'amount_yi', 'float_mcap_yi'];
+  const lines = [head.join(',')];
+  orderBy(rows, state.biasSort, BIAS_SORT_COLS).forEach((i) => {
+    const r = rows[i];
+    lines.push(cols.map((c) => {
+      const v = r[c];
+      return v === null || v === undefined ? '' : v;
+    }).join(','));
+  });
+  const blob = new Blob(['\uFEFF' + lines.join('\n')], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `乖离统计_${state.bias ? state.bias.date : ''}.csv`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+function bindBias() {
+  $('#btnBias').onclick = loadBias;
+  $('#bsDateLatest').onclick = () => {
+    $('#bsDate').value = '';
+    loadBias();
+  };
+  // 口径 tab：只换展示，不重新请求（后端两个口径都算好了）
+  $('#bsBasisTabs').addEventListener('click', (ev) => {
+    const btn = ev.target.closest('.bp-tab');
+    if (!btn || !state.bias) return;
+    state.biasBasis = btn.dataset.basis === 'close' ? 'close' : 'ma';
+    $('#bsBasisTabs').querySelectorAll('.bp-tab').forEach((b) => {
+      const on = b === btn;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    // 表头名字跟着口径走；箭头由 paintSortHeaders 统一重画（别手工拼文字）
+    $('#biasHead').dataset.label = biasBasis() === 'close' ? '乖离度(÷收盘)' : '乖离度';
+    paintSortHeaders('#biasTable', state.biasSort);
+    renderBiasKpi(state.bias);
+    renderBiasChart(state.bias);
+    renderBiasHist(state.bias);
+    renderBiasTable();
+  });
+  bindSortHead('#biasTable', state.biasSort, BIAS_SORT_COLS, () => {
+    paintSortHeaders('#biasTable', state.biasSort);
+    updateBiasSortUI();
+    renderBiasTable();
+  });
+  paintSortHeaders('#biasTable', state.biasSort);
+  updateBiasSortUI();
+  $('#biasSortReset').onclick = () => {
+    state.biasSort = { ...BIAS_DEFAULT_SORT };
+    paintSortHeaders('#biasTable', state.biasSort);
+    updateBiasSortUI();
+    renderBiasTable();
+  };
+  $('#biasTable tbody').addEventListener('click', (ev) => {
+    const tr = ev.target.closest('tr[data-code]');
+    if (!tr) return;
+    const row = state.biasRows.find((r) => r.code === tr.dataset.code);
+    if (row) openBiasDrawer(row);
+  });
+  $('#btnBiasExport').onclick = exportBiasCsv;
+}
+
+/* ------------------------------------------------------------------ */
+/* 情绪统计（涨停 / 跌停 / 炸板 / 昨涨停今溢价 / 最高板与板块）          */
+/* ------------------------------------------------------------------ */
+/* 回答的是「今天市场情绪怎么样、昨天打板的人今天赚没赚钱」：
+   涨停/跌停家数、炸板率、昨涨停今日开盘/收盘溢价与晋级率、最高板与涨停板块分布，
+   外加近 N 个交易日的情绪趋势。涨跌停 / 连板口径与连板梯队页同源（limits.py），
+   两页的「涨停家数 / 最高板」天然对得上。 */
+
+/* 百分点百分比（非比例）：2.75 → "2.75%" */
+function stPct(v, dg = 1) {
+  return v === null || v === undefined ? '—' : `${(Number(v) * 100).toFixed(dg)}%`;
+}
+
+/* 带符号的百分点幅度：2.75 → "+2.75%"，-0.66 → "-0.66%" */
+function stSgnPct(v, dg = 2) {
+  if (v === null || v === undefined) return '—';
+  const n = Number(v);
+  return `${n > 0 ? '+' : ''}${n.toFixed(dg)}%`;
+}
+
+function sentParams() {
+  const boards = Array.from(document.querySelectorAll('.stBd:checked')).map((o) => o.value);
+  if (!boards.length) { toast('请至少选择一个板块', 'warn'); return null; }
+  const q = new URLSearchParams();
+  q.set('days', String(Math.max(5, Math.min(60, Number($('#stDays').value) || 20))));
+  q.set('cycle_days', String(state.stCycleDays || 120));
+  q.set('exclude_st', $('#stExcludeSt').checked ? 'true' : 'false');
+  q.set('st_limit', $('#stStLimit').checked ? 'true' : 'false');
+  q.set('boards', boards.join(','));
+  const date = $('#stDate').value;
+  if (date) q.set('date', date);
+  return q.toString();
+}
+
+async function loadSentiment() {
+  const q = sentParams();
+  if (!q) return;
+  // 日期边界只在有交易日历时收紧一次（允许看任意历史交易日）
+  const di = $('#stDate');
+  if (!di.min && state.tradeDates && state.tradeDates.length) {
+    di.min = state.tradeDates[0];
+    di.max = state.tradeDates[state.tradeDates.length - 1];
+  }
+  const btn = $('#btnSentiment');
+  btn.disabled = true;
+  btn.textContent = '统计中…';
+  try {
+    const d = await api('/api/sentiment?' + q);
+    if (!d.ok) {
+      toast('统计失败：' + (d.reason || '未知原因'), 'err');
+      if (d.date_out_of_range && d.date_min) {
+        $('#stDate').value = '';
+        $('#stDate').min = d.date_min;
+        $('#stDate').max = d.date_max;
+      }
+      return;
+    }
+    state.sentiment = d;
+    state.stRows = d.rows || [];
+    state.stYdayRows = d.yesterday_rows || [];
+    $('#stConditions').innerHTML =
+      (d.conditions || []).map((c) => `<li>${esc(c)}</li>`).join('')
+      + (d.warnings || []).map((w) => `<li class="warn">⚠ ${esc(w)}</li>`).join('');
+    renderSentCycle(d);
+    renderSentCycleChart(d);
+    renderSentKpi(d);
+    renderSentTrend(d);
+    renderSentPremGroup(d);
+    renderSentYday();
+    renderSentTop(d);
+    paintSortHeaders('#stYdayTable', state.stYdaySort);
+    updateStYdaySortUI();
+    paintSortHeaders('#stTable', state.stSort);
+    updateStSortUI();
+    renderSentTable();
+    // 表格渲染后页面高度变化会切换纵向滚动条，容器宽度随之差 ~10px；
+    // 下一帧重新量一次尺寸，避免 canvas 比容器宽出一条（横向滚动条 / 裁切）
+    requestAnimationFrame(() => {
+      if (state.stTrendChart) state.stTrendChart.resize();
+      if (state.stCycleChart) state.stCycleChart.resize();
+    });
+    const m = d.metrics || {};
+    const cy = d.cycle || {};
+    toast(`${d.date} · 情绪周期 ${cy.score == null ? '—' : fmt(cy.score, 1)}（${cy.phase || '—'}）· 涨停 ${m.limit_up} / 跌停 ${m.limit_down} · ${d.elapsed}s`, 'ok');
+  } catch (e) {
+    toast('统计失败：' + e.message, 'err');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '统计';
+  }
+}
+
+/* 情绪周期指数卡（0~100）：大分数 + 阶段徽章 + 单日/5日变化 + 近 N 日走势 + 刻度条 + 6 分项 */
+function renderSentCycle(d) {
+  const cy = d && d.cycle;
+  const card = $('#stCycleCard');
+  if (!cy || cy.score == null) { card.hidden = true; return; }
+  card.hidden = false;
+  [0, 1, 2, 3, 4].forEach((i) => card.classList.remove('ph-' + i));
+  const idx = Math.max(0, Math.min(4, Number(cy.phase_index) || 0));
+  card.classList.add('ph-' + idx);
+  $('#stCycleMeta').textContent = `${d.date} 周${d.weekday || ''} · 权重 ${cy.weights_used}%`
+    + (cy.missing && cy.missing.length ? ` · 缺项：${cy.missing.join('、')}（权重已归一）` : '');
+  $('#stCycleVal').textContent = fmt(cy.score, 1);
+  $('#stCyclePhase').textContent = cy.phase || '—';
+  $('#stCycleDesc').textContent = cy.phase_desc || '';
+  const dlt = [];
+  const _delta = (v, label) => {
+    const cls = v >= 0 ? 'up' : 'down';
+    const sign = v > 0 ? '+' : '';
+    dlt.push(`${label} <b class="${cls}">${sign}${fmt(v, 1)}</b>`);
+  };
+  if (cy.delta_1d != null) _delta(cy.delta_1d, '较上一交易日');
+  if (cy.delta_5d != null) _delta(cy.delta_5d, '较 5 日前');
+  if (cy.direction) dlt.push(`<span class="st-cycle-dir">${esc(cy.direction)}</span>`);
+  $('#stCycleDelta').innerHTML = dlt.join(' · ');
+  $('#stCycleMarker').style.left = Math.max(0, Math.min(100, cy.score)) + '%';
+  $('#stCycleParts').innerHTML = (cy.parts || []).map((p) => {
+    const miss = p.score == null;
+    const w = miss ? 0 : Math.max(0, Math.min(100, p.score));
+    return `<div class="st-part${miss ? ' miss' : ''}" title="${esc((p.label || '') + '：' + (p.rule || ''))}">
+      <div class="st-part-top">
+        <span class="st-part-label">${esc(p.label || '')}</span>
+        <span class="st-part-w">权重 ${p.weight}%</span>
+        <span class="st-part-score">${miss ? '缺数据' : fmt(p.score, 1) + ' 分'}</span>
+      </div>
+      <div class="st-part-raw">${esc(p.raw_txt || '—')}</div>
+      <div class="st-part-bar"><i style="width:${w}%"></i></div>
+    </div>`;
+  }).join('');
+  const trend = d.trend || [];
+  $('#stCycleSpark').innerHTML = trend.map((t) => {
+    const c = t.cycle || {};
+    if (c.score == null) return `<i title="${esc(t.date + ' · 情绪周期 —')}"></i>`;
+    const pi = Math.max(0, Math.min(4, Number(c.phase_index) || 0));
+    const h = Math.max(3, Math.min(100, c.score));
+    return `<i class="phc-${pi}" style="height:${h}%" title="${esc(t.date + ' · 情绪周期 ' + fmt(c.score, 1) + '（' + (c.phase || '—') + '）')}"></i>`;
+  }).join('');
+  $('#stCycleSparkN').textContent = trend.length;
+}
+
+/* 情绪周期走势折线图（0~100）：按阶段着色 + 五阶段底色；数据来自 cycle_history（近 60/120/250 日） */
+function renderSentCycleChart(d) {
+  const hist = (d && d.cycle_history) || [];
+  const card = $('#stCycleChartCard');
+  if (!hist.length) { card.hidden = true; return; }
+  card.hidden = false;
+  const el = $('#stCycleChart');
+  if (!state.stCycleChart) state.stCycleChart = echarts.init(el);
+  const chart = state.stCycleChart;
+  // 阶段色与 .st-cycle.ph-* / .st-cyc-legend 保持一致
+  const PHASE = [
+    { up: 20, color: '#64d2ff' },   // 冰点
+    { up: 40, color: '#30d158' },   // 退潮
+    { up: 60, color: '#ffd60a' },   // 分歧
+    { up: 80, color: '#ff9f0a' },   // 发酵
+    { up: 100, color: '#ff453a' },  // 高潮
+  ];
+  const dates = hist.map((h) => h.date);
+  const scores = hist.map((h) => (h.score == null ? null : h.score));
+  const valid = hist.filter((h) => h.score != null);
+  const sc = valid.map((h) => h.score);
+  const avg = sc.length ? sc.reduce((a, b) => a + b, 0) / sc.length : null;
+  $('#stCycleChartMeta').textContent =
+    `${dates[0]} ~ ${dates[dates.length - 1]} · ${hist.length} 个交易日`
+    + (sc.length
+      ? ` · 区间 ${fmt(Math.min(...sc), 1)} ~ ${fmt(Math.max(...sc), 1)} · 均值 ${fmt(avg, 1)} · 当前 ${fmt(scores[scores.length - 1], 1)}`
+      : ' · 无有效读数');
+  const sgn = (v) => (v == null ? '—' : `${v > 0 ? '+' : ''}${fmt(v, 1)}`);
+  chart.setOption({
+    grid: { left: 40, right: 16, top: 14, bottom: 36 },
+    tooltip: {
+      trigger: 'axis',
+      axisPointer: { type: 'line', lineStyle: { color: C.line, width: 1 } },
+      backgroundColor: C.glass, borderColor: C.line,
+      textStyle: { color: C.text, fontSize: 12 },
+      formatter: (ps) => {
+        const h = hist[ps[0].dataIndex] || {};
+        return [
+          `<b>${esc(h.date)}</b>`,
+          `情绪周期 <b>${h.score == null ? '—' : fmt(h.score, 1)}</b>（${esc(h.phase || '—')}）· 较前日 ${sgn(h.delta_1d)}`,
+          `涨停 ${h.limit_up} · 跌停 ${h.limit_down} · 炸板 ${h.touched_up} 只`,
+          `炸板率 ${h.broken_rate == null ? '—' : (h.broken_rate * 100).toFixed(1) + '%'} · 最高 ${h.max_streak} 板`,
+          `昨涨停今收溢价 ${stSgnPct(h.prem_close, 2)} · 晋级率 ${stPct(h.promotion)}`,
+          `上涨 ${h.advance} · 下跌 ${h.decline}`,
+        ].join('<br/>');
+      },
+    },
+    xAxis: {
+      type: 'category', data: dates.map((s) => s.slice(2)), boundaryGap: false,
+      axisLine: { lineStyle: { color: C.line } }, axisTick: { show: false },
+      axisLabel: { color: C.text2, fontSize: 10, hideOverlap: true },
+    },
+    yAxis: {
+      type: 'value', min: 0, max: 100, interval: 20,
+      axisLabel: { color: C.muted, fontSize: 10 },
+      splitLine: { lineStyle: { color: C.grid } },
+    },
+    visualMap: {
+      show: false, type: 'piecewise', dimension: 1, seriesIndex: 0,
+      pieces: [
+        { gte: 0, lte: PHASE[0].up, color: PHASE[0].color },
+        { gt: PHASE[0].up, lte: PHASE[1].up, color: PHASE[1].color },
+        { gt: PHASE[1].up, lte: PHASE[2].up, color: PHASE[2].color },
+        { gt: PHASE[2].up, lte: PHASE[3].up, color: PHASE[3].color },
+        { gt: PHASE[3].up, lte: PHASE[4].up, color: PHASE[4].color },
+      ],
+    },
+    series: [{
+      name: '情绪周期', type: 'line', data: scores,
+      smooth: 0.25, connectNulls: false,
+      showSymbol: hist.length <= 60, symbol: 'circle', symbolSize: 5,
+      lineStyle: { width: 2 },
+      markArea: {
+        silent: true,
+        data: [
+          [{ yAxis: 0, itemStyle: { color: 'rgba(100,210,255,.075)' } }, { yAxis: 20 }],
+          [{ yAxis: 20, itemStyle: { color: 'rgba(48,209,88,.065)' } }, { yAxis: 40 }],
+          [{ yAxis: 40, itemStyle: { color: 'rgba(255,214,10,.055)' } }, { yAxis: 60 }],
+          [{ yAxis: 60, itemStyle: { color: 'rgba(255,159,10,.07)' } }, { yAxis: 80 }],
+          [{ yAxis: 80, itemStyle: { color: 'rgba(255,69,58,.08)' } }, { yAxis: 100 }],
+        ],
+      },
+    }],
+  }, true);
+}
+
+/* 8 张 KPI 卡（4 列 × 2 行）：先给当日家数，再给昨涨停溢价 / 晋级，最后是最高板与板块 */
+function renderSentKpi(d) {
+  const m = d.metrics || {};
+  $('#stKpiCard').hidden = false;
+  const signCls = (v) => (v === null || v === undefined ? '' : (Number(v) >= 0 ? 'hot' : 'cool'));
+  const ind = d.industry_summary || [];
+  const topInd = ind.length ? ind[0] : null;
+  const tieN = topInd ? ind.filter((g) => g.n === topInd.n).length : 0;
+  const hero = d.highest;
+  const items = [
+    { k: `涨停家数 · ${d.date} 周${d.weekday || ''}`, v: `${m.limit_up}`, cls: 'hot',
+      s: `昨日 ${m.prev_limit_up} 只 · 一字板 ${m.one_word} 只 · 最高 ${m.max_streak} 板` },
+    { k: '跌停家数', v: `${m.limit_down}`, cls: 'cool',
+      s: `昨日 ${m.prev_limit_down} 只 · 涨停/跌停比 ${m.limit_down ? fmt(m.limit_up / m.limit_down, 2) : '—'}` },
+    { k: '炸板率', v: stPct(m.broken_rate), cls: '',
+      s: `炸板 ${m.touched_up} 只 / 触板 ${m.limit_up + m.touched_up} 只 · 封板率 ${stPct(m.seal_rate)}` },
+    { k: '昨涨停今日溢价（收盘）', v: stSgnPct(m.prem_close, 2), cls: signCls(m.prem_close),
+      s: `开盘 ${stSgnPct(m.prem_open, 2)} · 中位 ${stSgnPct(m.prem_close_median, 2)} · 红盘率 ${stPct(m.red_ratio)}` },
+    { k: '昨涨停晋级率', v: stPct(m.promotion), cls: 'warn',
+      s: `昨涨停 ${m.prev_limit_up} 只 → 今晋级 ${m.promote_n} 只 · 跌停 ${m.prem_limit_down} 只` },
+    { k: '最高板', v: m.max_streak ? `${m.max_streak}板` : '—', cls: 'hot',
+      s: hero
+        ? `${hero.name}（${hero.symbol}）· ${hero.industry_l2 || '无行业'} · ${hero.seal}`
+          + (m.max_streak_count > 1 ? ` · 并列 ${m.max_streak_count} 只` : '')
+        : '今日无涨停' },
+    { k: '涨停家数最多板块', v: topInd ? topInd.l2 : '—', cls: 'txt',
+      s: topInd
+        ? `二级行业 · ${topInd.n} 只（${stPct(topInd.ratio)}）${tieN > 1 ? ` · 并列 ${tieN} 个` : ''} · ${fmt(topInd.amount_yi, 1)} 亿`
+        : '今日无涨停' },
+    { k: '上涨 / 下跌家数', v: `${m.advance} / ${m.decline}`, cls: '',
+      s: `平盘 ${m.flat} 只 · 统计日有行情 ${d.universe ? d.universe.on_anchor : '—'} 只` },
+  ];
+  $('#stKpi').innerHTML = items.map((it) => `
+    <div class="kpi ${it.cls}">
+      <div class="k">${esc(it.k)}</div>
+      <div class="v">${esc(it.v)}</div>
+      <div class="s">${esc(it.s)}</div>
+    </div>`).join('');
+}
+
+/* 情绪趋势：柱 = 涨停 / 跌停 / 炸板家数（左轴）；线 = 炸板率（内侧右轴）+ 昨涨停今收溢价率（外侧右轴） */
+function renderSentTrend(d) {
+  const trend = d.trend || [];
+  const card = $('#stTrendCard');
+  if (!trend.length) { card.hidden = true; return; }
+  card.hidden = false;
+  const el = $('#stTrendChart');
+  if (!state.stTrendChart) state.stTrendChart = echarts.init(el);
+  const chart = state.stTrendChart;
+  const dates = trend.map((t) => t.date.slice(5));
+  const lu = trend.map((t) => t.limit_up);
+  const ld = trend.map((t) => t.limit_down);
+  const tu = trend.map((t) => t.touched_up);
+  const br = trend.map((t) => (t.broken_rate == null ? null : +(t.broken_rate * 100).toFixed(1)));
+  const pc = trend.map((t) => t.prem_close);
+  $('#stTrendMeta').textContent =
+    `${trend[0].date} ~ ${trend[trend.length - 1].date} · ${trend.length} 个交易日 · 悬停看逐日明细`;
+  chart.setOption({
+    grid: { left: 46, right: 92, top: 48, bottom: 44 },
+    legend: {
+      top: 0, left: 0, itemWidth: 14, itemHeight: 8, itemGap: 14,
+      textStyle: { color: C.text2, fontSize: 11 },
+      data: ['涨停', '跌停', '炸板', '炸板率', '收盘溢价率'],
+    },
+    tooltip: {
+      trigger: 'axis', axisPointer: { type: 'shadow' },
+      backgroundColor: C.glass, borderColor: C.line,
+      textStyle: { color: C.text, fontSize: 12 },
+      formatter: (ps) => {
+        const t = trend[ps[0].dataIndex];
+        const promo = t.promotion == null ? '—' : (t.promotion * 100).toFixed(1) + '%';
+        return [
+          `<b>${esc(t.date)}</b>`,
+          `涨停 ${t.limit_up} 只 · 跌停 ${t.limit_down} 只 · 炸板 ${t.touched_up} 只`,
+          `炸板率 ${t.broken_rate == null ? '—' : (t.broken_rate * 100).toFixed(1) + '%'} · 最高 ${t.max_streak} 板`,
+          `昨涨停 ${t.prev_limit_up} 只 → 晋级率 ${promo}`,
+          `昨涨停今开溢价 ${stSgnPct(t.prem_open, 2)} · 今收溢价 ${stSgnPct(t.prem_close, 2)}`,
+          `上涨 ${t.advance} · 下跌 ${t.decline} · 平盘 ${t.flat}`,
+          `情绪周期 ${t.cycle && t.cycle.score != null ? fmt(t.cycle.score, 1) + '（' + (t.cycle.phase || '—') + '）' : '—'}`,
+        ].join('<br/>');
+      },
+    },
+    xAxis: {
+      type: 'category', data: dates,
+      axisLine: { lineStyle: { color: C.line } }, axisTick: { show: false },
+      axisLabel: {
+        color: C.text2, fontSize: 10, interval: trend.length > 24 ? 'auto' : 0,
+        rotate: trend.length > 12 ? 38 : 0,
+      },
+    },
+    yAxis: [
+      { type: 'value', name: '家数',
+        nameTextStyle: { color: C.muted, fontSize: 10, padding: [0, 0, 0, -22] },
+        axisLabel: { color: C.muted, fontSize: 10 }, minInterval: 1,
+        splitLine: { lineStyle: { color: C.grid } } },
+      { type: 'value',
+        axisLabel: { color: C.muted, fontSize: 10, formatter: '{value}%' },
+        splitLine: { show: false } },
+      { type: 'value', position: 'right', offset: 48,
+        axisLabel: { color: C.muted, fontSize: 10, formatter: '{value}%' },
+        splitLine: { show: false } },
+    ],
+    series: [
+      // 三组柱并列不堆叠：柱高直接 = 对应家数（堆叠时「涨停」柱会被炸板垫高）
+      { name: '涨停', type: 'bar', data: lu, barMaxWidth: 12, barGap: '18%',
+        itemStyle: { color: 'rgba(255,69,58,.80)', borderRadius: [2, 2, 0, 0] } },
+      { name: '跌停', type: 'bar', data: ld, barMaxWidth: 12,
+        itemStyle: { color: 'rgba(48,209,88,.80)', borderRadius: [2, 2, 0, 0] } },
+      { name: '炸板', type: 'bar', data: tu, barMaxWidth: 12,
+        itemStyle: { color: 'rgba(255,159,10,.72)', borderRadius: [2, 2, 0, 0] } },
+      { name: '炸板率', type: 'line', yAxisIndex: 1, data: br, symbol: 'circle', symbolSize: 4,
+        lineStyle: { width: 1.4, color: C.warning }, itemStyle: { color: C.warning } },
+      { name: '收盘溢价率', type: 'line', yAxisIndex: 2, data: pc, symbol: 'circle', symbolSize: 4,
+        lineStyle: { width: 1.6, color: C.accent }, itemStyle: { color: C.accent },
+        markLine: { silent: true, symbol: 'none', label: { show: false },
+          lineStyle: { color: C.muted, type: 'dashed', width: 1 }, data: [{ yAxis: 0 }] } },
+    ],
+  }, true);
+}
+
+/* 昨日涨停今日表现：全部 / 昨首板 / 昨连板 三行对照 */
+function renderSentPremGroup(d) {
+  const groups = d.prem_groups || [];
+  const card = $('#stPremCard');
+  if (!groups.length) { card.hidden = true; return; }
+  card.hidden = false;
+  const m = d.metrics || {};
+  $('#stPremMeta').textContent =
+    `${d.date} 对 ${d.prev_date || '—'} 涨停股的回测 · 收盘溢价均值 ${stSgnPct(m.prem_close, 2)} · 中位 ${stSgnPct(m.prem_close_median, 2)}`;
+  $('#stPremGroupTable tbody').innerHTML = groups.map((g) => {
+    const missed = Math.max(0, (g.prev_n || 0) - (g.n || 0));
+    return `
+    <tr>
+      <td><b>${esc(g.label)}</b></td>
+      <td class="num">${g.prev_n}</td>
+      <td class="num">${g.n}${missed ? ` <span class="muted">(停 ${missed})</span>` : ''}</td>
+      <td class="num ${pctClass(g.prem_open)}">${stSgnPct(g.prem_open, 2)}</td>
+      <td class="num ${pctClass(g.prem_close)}"><b>${stSgnPct(g.prem_close, 2)}</b></td>
+      <td class="num ${pctClass(g.prem_close_median)}">${stSgnPct(g.prem_close_median, 2)}</td>
+      <td class="num">${stPct(g.high_open_ratio)}</td>
+      <td class="num">${stPct(g.red_ratio)}</td>
+      <td class="num">${stPct(g.promotion)}</td>
+      <td class="num">${g.limit_down}</td>
+      <td class="num">${g.big_loss}${g.big_loss_ratio == null ? '' : `（${stPct(g.big_loss_ratio, 0)}）`}</td>
+    </tr>`;
+  }).join('');
+}
+
+/* 昨日涨停明细（可排序，点行看 K 线） */
+function renderSentYday() {
+  const tb = $('#stYdayTable tbody');
+  if (!tb) return;
+  const rows = state.stYdayRows;
+  const d = state.sentiment || {};
+  const m = d.metrics || {};
+  if (!rows.length) {
+    tb.innerHTML = '<tr><td colspan="12" class="empty">前一交易日没有涨停股</td></tr>';
+    $('#stYdayMeta').textContent = '';
+    return;
+  }
+  const order = orderBy(rows, state.stYdaySort, ST_YDAY_SORT_COLS);
+  tb.innerHTML = order.map((i) => {
+    const r = rows[i];
+    const cls = r.today_state === '涨停' ? 'st-st-up'
+      : r.today_state === '跌停' ? 'st-st-down'
+        : r.today_state === '炸板' ? 'st-st-warn'
+          : (r.today_state === '红盘' ? 'up' : (r.today_state === '绿盘' ? 'down' : 'st-st-dim'));
+    const stateTxt = r.today_state === '涨停' && r.today_seal
+      ? `涨停·${String(r.today_seal).replace('板', '')}` : r.today_state;
+    return `
+    <tr class="clickable" data-code="${esc(r.code)}">
+      <td class="code">${esc(r.symbol)}</td>
+      <td><b>${esc(r.name)}</b>${r.is_st ? ' <span class="muted">ST</span>' : ''}</td>
+      <td><b class="${r.yday_streak > 1 ? 'up' : ''}">${esc(r.yday_streak_label)}</b></td>
+      <td>${esc(String(r.yday_seal || '—').replace('板', ''))}</td>
+      <td><span class="ind" title="${esc([r.industry_l1, r.industry_l2, r.industry_l3].filter(Boolean).join(' / ') || '无行业分类')}">${esc(r.industry_l2 || '—')}</span></td>
+      <td class="num">${fmt(r.yday_close, 2)}</td>
+      <td class="num">${r.today_open == null ? '—' : fmt(r.today_open, 2)}</td>
+      <td class="num ${pctClass(r.open_prem)}">${stSgnPct(r.open_prem, 2)}</td>
+      <td class="num">${r.today_close == null ? '—' : fmt(r.today_close, 2)}</td>
+      <td class="num ${pctClass(r.close_prem)}"><b>${stSgnPct(r.close_prem, 2)}</b></td>
+      <td><span class="${cls}">${esc(stateTxt)}</span></td>
+      <td class="num">${r.amount_yi == null ? '—' : fmt(r.amount_yi, 2)}</td>
+    </tr>`;
+  }).join('');
+  $('#stYdayMeta').textContent =
+    `${d.prev_date || '—'} 涨停 ${rows.length} 只 · 今日有行情 ${m.prem_n} 只`
+    + (m.prem_missing ? ` · 停牌 ${m.prem_missing} 只` : '')
+    + ` · 晋级 ${m.promote_n} 只`;
+}
+
+/* 最高板卡片 + 涨停板块分布（二级行业表 / 概念 chips / 板块合计） */
+function renderSentTop(d) {
+  const card = $('#stTopCard');
+  const h = d.highest;
+  const ind = d.industry_summary || [];
+  const cpt = d.concept_summary || [];
+  if (!h && !ind.length) { card.hidden = true; return; }
+  card.hidden = false;
+  const m = d.metrics || {};
+  $('#stTopMeta').textContent =
+    `${d.date} · 涨停 ${d.rows_count} 只 · 覆盖 ${ind.length} 个二级行业、${cpt.length} 个概念`;
+
+  const hero = $('#stHero');
+  if (h) {
+    const allCpt = h.concepts || [];
+    const shown = allCpt.slice(0, 10);
+    hero.style.display = '';
+    hero.innerHTML = `
+      <div>
+        <div class="st-hero-name">${esc(h.name)} <span class="code">${esc(h.code)}</span>
+          <span class="tag">${esc(h.streak_label)}</span><span class="tag">${esc(h.seal)}</span>
+          ${h.is_st ? '<span class="tag wait">ST</span>' : ''}
+        </div>
+        <div class="st-hero-tags">
+          ${h.industry_l1 ? `<span class="ind">${esc(h.industry_l1)}</span>` : ''}
+          ${h.industry_l2 ? `<span class="ind">${esc(h.industry_l2)}</span>` : ''}
+          ${shown.map((c) => `<span class="cpt">${esc(c)}</span>`).join('')}
+          ${allCpt.length > shown.length ? `<span class="muted">+${allCpt.length - shown.length}</span>` : ''}
+        </div>
+        <div class="st-hero-nums">收盘 ${fmt(h.close, 2)} · 涨跌 ${fmtPct(h.pct_change)} · 成交额 ${fmt(h.amount_yi, 2)} 亿 · 流通市值 ${fmt(h.float_mcap_yi, 1)} 亿 · ${esc(h.board)}（${esc(h.limit_rate)}）</div>
+      </div>
+      <div class="st-hero-side">
+        <span class="big">${h.streak}板</span>
+        最高连板${m.max_streak_count > 1 ? `（并列 ${m.max_streak_count} 只）` : ''}<br/>点击看 K 线
+      </div>`;
+  } else {
+    hero.style.display = 'none';
+  }
+
+  $('#stIndMeta').textContent =
+    (ind.length > 10 ? `· 仅列前 10 / 共 ${ind.length} 个` : '')
+    + (d.industry_unmapped ? ` · ${d.industry_unmapped} 只无行业分类` : '');
+  $('#stIndTable tbody').innerHTML = ind.length ? ind.slice(0, 10).map((g) => `
+    <tr>
+      <td>${esc(g.l2)}</td>
+      <td class="num"><b class="up">${g.n}</b></td>
+      <td class="num">${g.multi || 0}</td>
+      <td class="num">${stPct(g.ratio)}</td>
+      <td class="num">${fmt(g.amount_yi, 1)}</td>
+    </tr>`).join('') : '<tr><td colspan="5" class="empty">今日无涨停</td></tr>';
+
+  $('#stCptMeta').textContent = d.concept_unmapped ? `· ${d.concept_unmapped} 只无概念归属` : '';
+  $('#stCptSummary').innerHTML = cpt.length
+    ? cpt.slice(0, 40).map((g) => `<span class="st-chip">${esc(g.concept)}<b>${g.n}</b></span>`).join('')
+      + (cpt.length > 40 ? `<span class="ind-more">…另有 ${cpt.length - 40} 个概念</span>` : '')
+    : '<span class="muted">今日涨停股未匹配到概念</span>';
+
+  $('#stBoardSummary').innerHTML = '<span class="muted">涨停板块分布：</span>'
+    + (d.board_summary || []).map((b) => `
+      <span><span class="st-bdname">${esc(b.board)}</span><b>${b.n}</b> 只 · ${stPct(b.ratio)} · ${fmt(b.amount_yi, 1)} 亿</span>`).join('');
+}
+
+/* 今日涨停明细（可排序，点行看 K 线） */
+function renderSentTable() {
+  const tb = $('#stTable tbody');
+  if (!tb) return;
+  const rows = state.stRows;
+  if (!rows.length) {
+    tb.innerHTML = '<tr><td colspan="12" class="empty">今日没有涨停个股</td></tr>';
+    $('#stMeta').textContent = '';
+    return;
+  }
+  const order = orderBy(rows, state.stSort, ST_SORT_COLS);
+  tb.innerHTML = order.map((i) => {
+    const r = rows[i];
+    const cpts = r.concepts || [];
+    const head = cpts.slice(0, 2);
+    const title = cpts.length
+      ? `${cpts.join('、')}（共 ${cpts.length} 个概念）`
+      : '本地板块文件未收录该标的概念';
+    const cptHtml = cpts.length
+      ? head.map((c) => `<span class="cpt">${esc(c)}</span>`).join('')
+        + (cpts.length > head.length
+          ? `<span class="cpt-more" title="${esc(title)}">+${cpts.length - head.length}</span>` : '')
+      : '<span class="cpt-empty">—</span>';
+    return `
+    <tr class="clickable" data-code="${esc(r.code)}">
+      <td><b class="up">${esc(r.streak_label)}</b></td>
+      <td class="code">${esc(r.symbol)}</td>
+      <td><b>${esc(r.name)}</b>${r.is_st ? ' <span class="muted">ST</span>' : ''}</td>
+      <td>${esc(r.seal)}</td>
+      <td><span class="ind" title="${esc([r.industry_l1, r.industry_l2, r.industry_l3].filter(Boolean).join(' / ') || '无行业分类')}">${esc(r.industry_l2 || '—')}</span></td>
+      <td class="cpt-cell" title="${esc(title)}">${cptHtml}</td>
+      <td class="num">${fmt(r.close, 2)}</td>
+      <td class="num up">${fmtPct(r.pct_change)}</td>
+      <td class="num">${fmt(r.amount_yi, 2)}</td>
+      <td class="num">${fmt(r.float_mcap_yi, 1)}</td>
+      <td>${esc(r.limit_rate)}</td>
+      <td>${esc(r.board)}</td>
+    </tr>`;
+  }).join('');
+  const d = state.sentiment || {};
+  $('#stMeta').textContent =
+    `${rows.length} 只 · 最高 ${d.metrics ? d.metrics.max_streak : '—'} 板（点行看 K 线）`;
+}
+
+function updateStYdaySortUI() {
+  const el = $('#stYdaySortHint');
+  if (!el) return;
+  const th = document.querySelector(`#stYdayTable thead th[data-sort="${state.stYdaySort.key}"]`);
+  const label = th ? (th.dataset.label || state.stYdaySort.key) : state.stYdaySort.key;
+  el.textContent = `点行看 K 线 · 排序：${label} ${state.stYdaySort.dir === 'desc' ? '降序' : '升序'}`;
+  const btn = $('#stYdaySortReset');
+  if (btn) {
+    btn.hidden = state.stYdaySort.key === ST_YDAY_DEFAULT_SORT.key
+      && state.stYdaySort.dir === ST_YDAY_DEFAULT_SORT.dir;
+  }
+}
+
+function updateStSortUI() {
+  const el = $('#stSortHint');
+  if (!el) return;
+  const th = document.querySelector(`#stTable thead th[data-sort="${state.stSort.key}"]`);
+  const label = th ? (th.dataset.label || state.stSort.key) : state.stSort.key;
+  el.textContent = `点行看 K 线 · 排序：${label} ${state.stSort.dir === 'desc' ? '降序' : '升序'}`;
+  const btn = $('#stSortReset');
+  if (btn) btn.hidden = state.stSort.key === ST_DEFAULT_SORT.key && state.stSort.dir === ST_DEFAULT_SORT.dir;
+}
+
+/* 明细行进抽屉前补默认买卖价（与连板梯队 / 乖离统计同一套做法） */
+function openSentDrawer(r) {
+  const sellP = (Number($('#fSellProfit').value) || 4.5) / 100;
+  const base = r.today_close != null && r.today_close !== '' ? Number(r.today_close)
+    : (r.close != null ? Number(r.close) : Number(r.yday_close));
+  openDrawer({
+    ...r,
+    close: base,
+    signal_date: r.date,
+    buy_price: base,
+    sell_price: Number((base * (1 + sellP)).toFixed(2)),
+    vol_ratio: null,
+    ma_volume: null,
+    volume: null,
+  });
+}
+
+function exportSentCsv() {
+  const rows = state.stRows;
+  if (!rows.length) { toast('没有可导出的结果', 'warn'); return; }
+  const head = ['连板', '代码', '名称', '封板', '一级行业', '二级行业', '三级行业', '概念数',
+    '收盘价', '涨跌幅(%)', '成交额(亿)', '流通市值(亿)', '涨跌幅限制', '板块', '交易日'];
+  const cols = ['streak_label', 'symbol', 'name', 'seal', 'industry_l1', 'industry_l2',
+    'industry_l3', 'concept_n', 'close', 'pct_change', 'amount_yi', 'float_mcap_yi',
+    'limit_rate', 'board', 'date'];
+  const lines = [head.join(',')];
+  orderBy(rows, state.stSort, ST_SORT_COLS).forEach((i) => {
+    const r = rows[i];
+    lines.push(cols.map((c) => {
+      const v = r[c];
+      return v === null || v === undefined ? '' : v;
+    }).join(','));
+  });
+  const blob = new Blob(['\uFEFF' + lines.join('\n')], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `情绪统计_今日涨停_${state.sentiment ? state.sentiment.date : ''}.csv`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+function bindSentiment() {
+  $('#btnSentiment').onclick = loadSentiment;
+  $('#stDateLatest').onclick = () => {
+    $('#stDate').value = '';
+    loadSentiment();
+  };
+  $('#stDays').onchange = loadSentiment;
+  document.querySelectorAll('.stBd').forEach((o) => { o.onchange = loadSentiment; });
+  $('#stExcludeSt').onchange = loadSentiment;
+  $('#stStLimit').onchange = loadSentiment;
+
+  // 周期走势范围切换：改回看天数并重新请求（按钮高亮先行，失败时旧数据仍在）
+  document.querySelectorAll('#stCycleRange .st-cyc-btn').forEach((b) => {
+    b.onclick = () => {
+      const v = Math.max(20, Math.min(250, Number(b.dataset.cdays) || 120));
+      if (v === state.stCycleDays) return;
+      state.stCycleDays = v;
+      document.querySelectorAll('#stCycleRange .st-cyc-btn').forEach((x) => {
+        x.classList.toggle('active', x === b);
+      });
+      loadSentiment();
+    };
+  });
+
+  bindSortHead('#stYdayTable', state.stYdaySort, ST_YDAY_SORT_COLS, () => {
+    paintSortHeaders('#stYdayTable', state.stYdaySort);
+    updateStYdaySortUI();
+    renderSentYday();
+  });
+  paintSortHeaders('#stYdayTable', state.stYdaySort);
+  updateStYdaySortUI();
+  $('#stYdaySortReset').onclick = () => {
+    state.stYdaySort = { ...ST_YDAY_DEFAULT_SORT };
+    paintSortHeaders('#stYdayTable', state.stYdaySort);
+    updateStYdaySortUI();
+    renderSentYday();
+  };
+  $('#stYdayTable tbody').addEventListener('click', (ev) => {
+    const tr = ev.target.closest('tr[data-code]');
+    if (!tr) return;
+    const row = state.stYdayRows.find((r) => r.code === tr.dataset.code);
+    if (row) openSentDrawer(row);
+  });
+
+  bindSortHead('#stTable', state.stSort, ST_SORT_COLS, () => {
+    paintSortHeaders('#stTable', state.stSort);
+    updateStSortUI();
+    renderSentTable();
+  });
+  paintSortHeaders('#stTable', state.stSort);
+  updateStSortUI();
+  $('#stSortReset').onclick = () => {
+    state.stSort = { ...ST_DEFAULT_SORT };
+    paintSortHeaders('#stTable', state.stSort);
+    updateStSortUI();
+    renderSentTable();
+  };
+  $('#stTable tbody').addEventListener('click', (ev) => {
+    const tr = ev.target.closest('tr[data-code]');
+    if (!tr) return;
+    const row = state.stRows.find((r) => r.code === tr.dataset.code);
+    if (row) openSentDrawer(row);
+  });
+  $('#stHero').addEventListener('click', () => {
+    const h = state.sentiment && state.sentiment.highest;
+    if (h) openSentDrawer(h);
+  });
+  $('#btnStExport').onclick = exportSentCsv;
+}
+
+/* ------------------------------------------------------------------ */
 /* 初始化                                                              */
 /* ------------------------------------------------------------------ */
 const VIEW_META = {
@@ -3664,6 +4742,14 @@ const VIEW_META = {
   intersect: {
     title: '板块交集',
     sub: '二级行业 ∩ 概念 = 同时属于两侧的个股 · 左侧行业多选（并集）· 右侧概念可任一/全部 · 点行看 K 线',
+  },
+  bias: {
+    title: '乖离统计',
+    sub: '全市场 N 日真实乖离度（前复权、成交额加权成本）· 区间分布 + 平均值 / 中位数 / 分位 · 两个口径切换不重算 · 点行看 K 线',
+  },
+  sentiment: {
+    title: '情绪统计',
+    sub: '涨停 / 跌停家数 · 炸板率 · 昨日涨停今日溢价率与晋级率 · 最高板与涨停板块分布 · 近 N 日情绪趋势 · 点行看 K 线',
   },
   board: {
     title: '板块看盘',
@@ -3709,6 +4795,21 @@ function switchTab(name) {
   if (name === 'streak') {
     if (!state.streak) loadStreaks();
     else if (state.streakChart) setTimeout(() => state.streakChart.resize(), 80);
+  }
+  // 乖离统计：首次切过去时加载（全市场 250 根窗口约 0.5s）；
+  // 已有结果就只把图重新量一次尺寸，避免每次切页都重算
+  if (name === 'bias') {
+    if (!state.bias) loadBias();
+    else if (state.biasChart) setTimeout(() => state.biasChart.resize(), 80);
+  }
+  // 情绪统计：首次切过去时加载（全市场窗口约 0.1~0.3s）；
+  // 已有结果就只把趋势图重新量一次尺寸，避免每次切页都重算
+  if (name === 'sentiment') {
+    if (!state.sentiment) loadSentiment();
+    else {
+      if (state.stTrendChart) setTimeout(() => state.stTrendChart.resize(), 80);
+      if (state.stCycleChart) setTimeout(() => state.stCycleChart.resize(), 80);
+    }
   }
   // 自选板块：**每次切过来都重扫清单**（后端每次请求都会重算源文件指纹，
   // 0.34ms），这样在通达信里新建 / 改名 / 删掉自选板块之后，只要回到本页
@@ -3773,6 +4874,10 @@ async function init() {
   bindStreakSummary();
   // ---- 板块交集 ----
   bindIntersect();
+  // ---- 乖离统计 ----
+  bindBias();
+  // ---- 情绪统计 ----
+  bindSentiment();
   bindSortHead('#streakTable', state.streakSort, STREAK_SORT_COLS, () => {
     paintSortHeaders('#streakTable', state.streakSort);
     updateStreakSortUI();
@@ -3812,6 +4917,9 @@ async function init() {
   window.addEventListener('resize', () => {
     if (state.klineChart) state.klineChart.resize();
     if (state.streakChart) state.streakChart.resize();
+    if (state.biasChart) state.biasChart.resize();
+    if (state.stTrendChart) state.stTrendChart.resize();
+    if (state.stCycleChart) state.stCycleChart.resize();
     if (state.bpIndexChart) state.bpIndexChart.resize();
     if (state.bpStockChart) state.bpStockChart.resize();
   });

@@ -857,3 +857,218 @@ tbody tr.sel td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
   padding: 0 0 8px; font-size: 12px; color: #ff9f0a;
 }
 .tdx-stale[hidden] { display: none; }
+
+/* ==========================================================================
+   乖离统计
+   --------------------------------------------------------------------------
+   区间表右侧的「分布」是个纯色条（无渐变）：宽度 = 该区间只数 / 最大区间只数。
+   负乖离（价在成本下方）用跌绿，正乖离用涨红，与全站涨跌配色一致。
+   ========================================================================== */
+.bp-tab[data-basis="ma"] i { background: var(--accent); }
+.bp-tab[data-basis="close"] i { background: var(--warning); }
+
+.bias-share-col { width: 26%; }
+.bias-bar {
+  display: block; height: 8px; border-radius: 2px;
+  background: rgba(255, 255, 255, .08);
+}
+.bias-bar > i { display: block; height: 100%; border-radius: 2px; min-width: 1px; }
+.bias-bar.pos > i { background: var(--up); }
+.bias-bar.neg > i { background: var(--down); }
+
+/* 条件清单里的告警行（口径降级 / 被剔除的样本数）用警示色 */
+.conditions li.warn { color: var(--warning); }
+
+/* ==========================================================================
+   情绪统计（涨停/跌停/炸板/昨涨停溢价/最高板与板块）
+   --------------------------------------------------------------------------
+   8 张 KPI 卡固定 4 列（.kpi-row 默认 auto-fit 会把 8 张挤成 128px 的细条）。
+   最高板卡片沿用梯队「最高板」的涨红底色；板块分布用表 + 概念 chip。
+   ========================================================================== */
+.kpi-row.st-kpi { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.kpi-row.st-kpi .kpi.txt .v { font-size: 17px; }
+@media (max-width: 1120px) { .kpi-row.st-kpi { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* 昨日涨停分组表：11 列，给最小宽度防挤成竖条 */
+#stPremGroupTable { min-width: 900px; }
+.st-group-wrap { max-height: none; }
+
+/* 最高板卡片（可点开 K 线） */
+.st-hero {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 10px 18px; padding: 12px 14px; margin-bottom: 12px;
+  border-radius: var(--radius-lg);
+  background: rgba(255, 69, 58, .07); border: 1px solid rgba(255, 69, 58, .22);
+  cursor: pointer;
+  transition: background-color var(--ease), border-color var(--ease);
+}
+.st-hero:hover { background: rgba(255, 69, 58, .12); border-color: rgba(255, 69, 58, .4); }
+.st-hero-name {
+  font-size: 16px; font-weight: 600;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+}
+.st-hero-name .code {
+  font-family: var(--font-mono); font-size: 12px; color: var(--muted); font-weight: 400;
+}
+.st-hero-tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; align-items: center; }
+.st-hero-nums {
+  margin-top: 7px; font-size: 12px; color: var(--text-2); font-family: var(--font-mono);
+}
+.st-hero-side { text-align: right; font-size: 12px; color: var(--muted); line-height: 1.7; }
+.st-hero-side .big {
+  display: block; font-family: var(--font-mono); font-size: 26px; font-weight: 600;
+  color: var(--up); line-height: 1.15;
+}
+
+/* 行业 / 概念两栏 */
+.st-split { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 14px; }
+@media (max-width: 1120px) { .st-split { grid-template-columns: 1fr; } }
+.st-block h3 {
+  margin: 0 0 8px; font-family: var(--font-sans); font-size: 13px; font-weight: 600;
+  color: var(--text-2);
+}
+.st-small-wrap { max-height: 420px; }
+.st-chips { display: flex; flex-wrap: wrap; gap: 6px; align-content: flex-start; }
+.st-chip {
+  display: inline-flex; align-items: baseline; gap: 4px;
+  padding: 3px 8px; border-radius: 999px; font-size: 11.5px;
+  background: rgba(191, 90, 242, .10); color: var(--text-2);
+  border: 1px solid rgba(191, 90, 242, .28);
+}
+.st-chip b { color: #bf5af2; font-family: var(--font-mono); }
+.st-bdrow {
+  display: flex; flex-wrap: wrap; gap: 6px 18px; align-items: baseline;
+  margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line);
+  font-size: 12px; color: var(--text-2);
+}
+.st-bdrow b { font-family: var(--font-mono); color: var(--text); }
+.st-bdrow .st-bdname { margin-right: 4px; color: var(--text); }
+
+/* 今日状态文字：涨停红 / 跌停绿 / 炸板橙 / 停牌·平盘 灰 */
+.st-st-up { color: var(--up); font-weight: 600; }
+.st-st-down { color: var(--down); font-weight: 600; }
+.st-st-warn { color: var(--warning); }
+.st-st-dim { color: var(--muted); }
+
+/* --------------------------------------------------------------------------
+   情绪周期指数卡（0~100 分项加权）
+   阶段配色：冰点冰蓝 / 退潮绿 / 分歧黄 / 发酵橙 / 高潮红（A 股热=红）
+   -------------------------------------------------------------------------- */
+.st-cycle { --ph: var(--muted); --ph-soft: rgba(255,255,255,.07); --ph-line: var(--line-strong); }
+.st-cycle.ph-0 { --ph: #64d2ff; --ph-soft: rgba(100,210,255,.13); --ph-line: rgba(100,210,255,.32); }
+.st-cycle.ph-1 { --ph: #30d158; --ph-soft: rgba(48,209,88,.13);  --ph-line: rgba(48,209,88,.32); }
+.st-cycle.ph-2 { --ph: #ffd60a; --ph-soft: rgba(255,214,10,.12); --ph-line: rgba(255,214,10,.32); }
+.st-cycle.ph-3 { --ph: #ff9f0a; --ph-soft: rgba(255,159,10,.13); --ph-line: rgba(255,159,10,.32); }
+.st-cycle.ph-4 { --ph: #ff453a; --ph-soft: rgba(255,69,58,.14);  --ph-line: rgba(255,69,58,.34); }
+
+.st-cycle-head { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 22px; }
+.st-cycle-main { display: flex; align-items: center; gap: 10px; }
+.st-cycle-score { display: flex; align-items: baseline; }
+.st-cycle-score #stCycleVal {
+  font-family: var(--font-mono); font-size: 44px; font-weight: 600;
+  line-height: 1; color: var(--ph); letter-spacing: -1px;
+}
+.st-cycle-score small {
+  margin-left: 4px; font-family: var(--font-mono); font-size: 12px; color: var(--muted);
+}
+.st-cycle-phase {
+  padding: 3px 10px; border-radius: 999px; font-size: 13px; font-weight: 600;
+  color: var(--ph); background: var(--ph-soft); border: 1px solid var(--ph-line);
+  line-height: 1.5;
+}
+.st-cycle-info { min-width: 220px; flex: 1 1 260px; }
+.st-cycle-desc { font-size: 13px; color: var(--text-2); }
+.st-cycle-delta { margin-top: 4px; font-size: 12px; color: var(--muted); font-family: var(--font-mono); }
+.st-cycle-delta b { font-weight: 600; }
+.st-cycle-delta .st-cycle-dir {
+  display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 999px;
+  font-family: var(--font-sans); font-size: 11px; color: var(--ph);
+  background: var(--ph-soft); border: 1px solid var(--ph-line);
+}
+.st-cycle-spark-wrap { flex: 1 1 220px; max-width: 340px; margin-left: auto; }
+.st-cycle-spark-title { font-size: 11px; color: var(--muted); margin-bottom: 4px; text-align: right; }
+.st-cycle-spark { display: flex; align-items: flex-end; gap: 2px; height: 46px; }
+.st-cycle-spark i {
+  flex: 1 1 0; min-width: 1px; border-radius: 2px 2px 0 0;
+  background: var(--muted); opacity: .38; font-style: normal;
+}
+.st-cycle-spark i:last-child { opacity: 1; }
+.st-cycle-spark i.phc-0 { background: #64d2ff; }
+.st-cycle-spark i.phc-1 { background: #30d158; }
+.st-cycle-spark i.phc-2 { background: #ffd60a; }
+.st-cycle-spark i.phc-3 { background: #ff9f0a; }
+.st-cycle-spark i.phc-4 { background: #ff453a; }
+
+.st-gauge { position: relative; display: flex; height: 12px; margin-top: 16px; }
+.st-gauge-band { flex: 1 1 0; height: 100%; opacity: .26; }
+.st-gauge-band.b0 { background: #64d2ff; border-radius: 6px 0 0 6px; }
+.st-gauge-band.b1 { background: #30d158; }
+.st-gauge-band.b2 { background: #ffd60a; }
+.st-gauge-band.b3 { background: #ff9f0a; }
+.st-gauge-band.b4 { background: #ff453a; border-radius: 0 6px 6px 0; }
+.st-cycle.ph-0 .b0, .st-cycle.ph-1 .b1, .st-cycle.ph-2 .b2,
+.st-cycle.ph-3 .b3, .st-cycle.ph-4 .b4 { opacity: 1; }
+.st-gauge-marker {
+  position: absolute; top: -5px; bottom: -5px; width: 4px; margin-left: -2px;
+  border-radius: 3px; background: #fff; border: 1px solid rgba(0,0,0,.35);
+  left: 0;
+}
+.st-gauge-labels { display: flex; margin-top: 6px; font-size: 11px; color: var(--muted); }
+.st-gauge-labels span { flex: 1 1 0; text-align: center; white-space: nowrap; }
+.st-gauge-labels span:first-child { text-align: left; }
+.st-gauge-labels span:last-child { text-align: right; }
+
+.st-cycle-parts {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px 16px; margin-top: 14px;
+}
+@media (max-width: 1120px) {
+  .st-cycle-parts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .st-cycle-spark-wrap { max-width: none; margin-left: 0; }
+}
+@media (max-width: 720px) { .st-cycle-parts { grid-template-columns: 1fr; } }
+.st-part {
+  padding: 9px 11px; border-radius: var(--radius);
+  background: rgba(255,255,255,.035); border: 1px solid var(--line);
+}
+.st-part.miss { opacity: .55; }
+.st-part-top { display: flex; align-items: baseline; gap: 6px; font-size: 12px; }
+.st-part-label { font-weight: 600; color: var(--text); }
+.st-part-w { color: var(--muted); font-size: 11px; }
+.st-part-score { margin-left: auto; font-family: var(--font-mono); font-weight: 600; color: var(--ph); }
+.st-part.miss .st-part-score { color: var(--muted); font-family: var(--font-sans); font-weight: 400; }
+.st-part-raw {
+  margin-top: 3px; font-size: 12px; color: var(--text-2);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.st-part-bar {
+  margin-top: 7px; height: 5px; border-radius: 3px;
+  background: rgba(255,255,255,.08); overflow: hidden;
+}
+.st-part-bar i { display: block; height: 100%; border-radius: 3px; background: var(--ph); }
+
+/* 情绪周期走势折线图卡：范围切换按钮 + 阶段图例 + 画布 */
+.st-cyc-range {
+  display: inline-flex; align-items: center; gap: 2px; padding: 2px;
+  border-radius: 8px; background: rgba(255,255,255,.05); border: 1px solid var(--line);
+}
+.st-cyc-btn {
+  border: 0; background: transparent; color: var(--text-2); font-family: inherit;
+  font-size: 12px; line-height: 1.6; padding: 2px 10px; border-radius: 6px; cursor: pointer;
+  white-space: nowrap;
+}
+.st-cyc-btn:hover { color: var(--text); background: rgba(255,255,255,.06); }
+.st-cyc-btn.active { color: #fff; background: var(--accent); }
+.st-cyc-legend {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px;
+  margin: -2px 0 6px; font-size: 12px; color: var(--text-2);
+}
+.st-cyc-legend span { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.st-cyc-legend i { width: 14px; height: 4px; border-radius: 2px; display: inline-block; }
+.st-cyc-legend i.phc-0 { background: #64d2ff; }
+.st-cyc-legend i.phc-1 { background: #30d158; }
+.st-cyc-legend i.phc-2 { background: #ffd60a; }
+.st-cyc-legend i.phc-3 { background: #ff9f0a; }
+.st-cyc-legend i.phc-4 { background: #ff453a; }
+.chart.st-cyc-chart { height: 320px; }
+@media (max-width: 720px) { .chart.st-cyc-chart { height: 260px; } }

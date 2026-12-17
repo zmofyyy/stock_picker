@@ -15,6 +15,7 @@ import numpy as np
 import pandas as pd
 
 from .boards import BoardIndex
+from .cycle import CYCLE_NOTE, cycle_direction, cycle_index
 from .config import CACHE_DIR, Config
 from .concepts import ConceptIndex
 from .industry import IndustryIndex
@@ -28,7 +29,7 @@ from .limits import (
 )
 from .names import NameIndex
 from .shares import FloatShareIndex
-from .divfactor import DivFactorIndex, build_factor_series
+from .divfactor import DivFactorIndex, build_factor_series, step_factor
 from .tdx_formula import FORMULA_TYPES, TYPE_LABELS, TdxFormula, TdxFormulaError
 from .watchblocks import WatchBlockIndex
 from .tdx_reader import (
@@ -1628,6 +1629,1075 @@ class MarketService:
             "st_limit": st_limit,
             "boards": boards,
             "markets": markets,
+            "elapsed": round(time.perf_counter() - t_start, 3),
+        }
+
+    # ------------------------------------------------------------------
+    # 全市场「真实乖离度」区间统计
+    # ------------------------------------------------------------------
+    def bias_stats(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """全市场 N 日**真实乖离度**的横截面统计：区间分布 + 平均值。
+
+        **「真实」= 前复权**。本项目缓存的 ``close`` / ``amount`` /
+        ``volume`` 都是不复权原始值，直接用会把除权前后的两种价位尺度混在
+        一起，跨除权日的「乖离度」会出现假跳空（详见 :meth:`_bias`）。
+        这里用与 K 线抽屉「偏离度」附图**同一个公式**，保证页面与个股附图
+        的数字对得上::
+
+            F      := 前复权因子（锚点日 = 1，越早越小）
+            MA_N   := Σ(amount) / Σ(volume / F)      # 成交额加权的复权均价
+            bias   := (close - MA_N) / MA_N  × 100   # 标准乖离率（÷ 均线）
+            bias_c := (close - MA_N) / close × 100   # 通达信自定义式（÷ 收盘）
+
+        两种口径只差一个单调映射，都返回：``bias`` 作主口径（与通达信内置
+        BIAS 指标一致），``bias_c`` 作对照（与本项目附图一一致）。
+
+        **样本口径**：锚点日**必须有自己的 K 线**（停牌股不参与，否则它几周前
+        的旧价会冒充当日横截面）；窗口内不足 N 根的新股也剔除，两者都计入
+        ``universe`` 里单独报数。
+
+        :param params: ``window``（默认 250，5~500）/ ``date``（锚点交易日，
+            空 = 最新）/ ``markets`` / ``boards`` / ``exclude_st`` /
+            ``max_rows``（明细行数上限，统计不受影响）/ ``sort``
+        """
+        t_start = time.perf_counter()
+        cfg = self.config.section("screen")
+        window = int(params.get("window") or 250)
+        window = max(5, min(500, window))
+        exclude_st = params.get("exclude_st")
+        if exclude_st is None:
+            exclude_st = cfg.get("exclude_st", True)
+        max_rows = max(1, int(params.get("max_rows") or 800))
+
+        markets = params.get("markets")
+        markets = list(MARKET_ORDER) if markets is None else [
+            m.lower() for m in as_multi(markets)
+        ]
+        unknown_m = [m for m in markets if m not in MARKET_ORDER]
+        if unknown_m or not markets:
+            return {"ok": False, "rows": [], "hist": [],
+                    "reason": f"交易所取值非法 {unknown_m or markets}"
+                              f"（可选：{'/'.join(MARKET_ORDER)}）"}
+        # 统计「所有个股」→ 默认四个板块全要（不像选股那样默认剔除创业/科创/北交）
+        boards = params.get("boards")
+        boards = list(BOARD_ORDER) if boards is None else as_multi(boards)
+        if not boards:
+            return {"ok": False, "rows": [], "hist": [], "reason": "未选择任何板块"}
+        unknown_b = [b for b in boards if b not in BOARD_ORDER]
+        if unknown_b:
+            return {"ok": False, "rows": [], "hist": [],
+                    "reason": f"未知板块 {unknown_b}（可选：{'/'.join(BOARD_ORDER)}）"}
+
+        df = self.bars()
+        if len(df) == 0:
+            return {"ok": False, "rows": [], "hist": [],
+                    "reason": "本地行情缓存为空，请先点『刷新数据』"}
+        all_dates = self.all_dates()
+        if len(all_dates) == 0:
+            return {"ok": False, "rows": [], "hist": [], "reason": "没有可用交易日"}
+
+        date_min = ymd_to_iso(int(all_dates[0]))
+        date_max = ymd_to_iso(int(all_dates[-1]))
+        raw_date = params.get("date")
+        if raw_date:
+            d = iso_to_ymd(str(raw_date))
+            if not np.isin(d, all_dates):
+                return {
+                    "ok": False, "rows": [], "hist": [],
+                    "reason": f"{ymd_to_iso(d)} 不是本地数据里的交易日"
+                              f"（可选范围 {date_min} ~ {date_max}）",
+                    "date_out_of_range": True, "date_min": date_min, "date_max": date_max,
+                }
+            anchor = int(d)
+        else:
+            anchor = int(all_dates[-1])
+
+        # --- 1) 交易所 / 板块 / ST 掩码（在类别层算，不逐行） -------------
+        cats = df["code"].cat.categories
+        n_cat = len(cats)
+        cat_ok = np.ones(n_cat, dtype=bool)
+        cat_ok &= np.fromiter(
+            (is_a_share(c) for c in cats), dtype=bool, count=n_cat
+        )
+        if len(markets) < len(MARKET_ORDER):
+            mset = set(markets)
+            cat_ok &= np.fromiter(
+                (split_code(c)[1] in mset for c in cats), dtype=bool, count=n_cat
+            )
+        if len(boards) < len(BOARD_ORDER):
+            bmap = self.board_map(list(cats))
+            allowed = set(boards)
+            cat_ok &= np.fromiter(
+                (bmap.get(c) in allowed for c in cats), dtype=bool, count=n_cat
+            )
+        cat_names = [self.names.get(c) or "" for c in cats]
+        if exclude_st:
+            cat_ok &= np.fromiter(
+                (not is_st_or_delisting(n) for n in cat_names), dtype=bool, count=n_cat
+            )
+
+        # --- 2) 每只股票的「截至锚点日最后 N 根」 -------------------------
+        win = self._streak_window(anchor, window)
+        rows_, cat_arr = win["rows"], win["cat"]
+        if rows_.size == 0:
+            return {"ok": False, "rows": [], "hist": [], "reason": "窗口内没有行情数据"}
+        # ⚠️ ``_streak_window`` 返回的 ``seg_len`` 是**按行重复**过的（供
+        # ``pos == seg_len - 1`` 判定段尾），这里要的是**每段长度**，按类别重算。
+        seg_len = np.bincount(cat_arr, minlength=n_cat).astype("int64")
+        seg_starts = np.r_[0, np.cumsum(seg_len)[:-1]]
+        seg_last = seg_starts + seg_len - 1
+
+        sub_date = df["date"].to_numpy()[rows_]
+        sub_close = df["close"].to_numpy()[rows_]
+        sub_amt = df["amount"].to_numpy()[rows_].astype("float64")
+        sub_vol = df["volume"].to_numpy()[rows_].astype("float64")
+
+        # --- 3) 前复权因子：只对窗口内真有除权事件的股票做折算 -----------
+        # 逐股调 build_factor_series 是纯 Python 循环（3777 只 ≈ 13s），这里改成
+        # 「按事件向量化乘」：一个事件只影响它之前的那一段，成本 = 事件数（约 4k）
+        # 次切片乘法。
+        factor = np.ones(rows_.size, dtype="float64")
+        div = getattr(self, "div_factors", None)
+        adjusted = bool(div is not None and getattr(div, "events", None))
+        n_factor_codes = 0
+        if adjusted:
+            for k in np.flatnonzero(seg_len):
+                s = int(seg_starts[k])
+                e = s + int(seg_len[k])
+                evs = div.events_of(str(cats[k]))
+                if not evs:
+                    continue
+                dseg = sub_date[s:e]
+                cseg = sub_close[s:e]
+                d_last = int(dseg[-1])
+                touched = False
+                for ev in evs:
+                    ed = int(ev[0])
+                    if ed > d_last:
+                        continue          # 除权发生在锚点日之后 → 不回折
+                    j = int(np.searchsorted(dseg, ed))
+                    if j <= 0:
+                        continue          # 窗口第一根当天除权，没有前收可算
+                    nf = step_factor(ev[1], ev[2], ev[3], ev[4], float(cseg[j - 1]))
+                    if nf is not None:
+                        factor[s:s + j] *= nf
+                        touched = True
+                if touched:
+                    n_factor_codes += 1
+
+        # --- 4) 成交额加权复权均价（段内一次性求和） ---------------------
+        with np.errstate(divide="ignore", invalid="ignore"):
+            vol_adj = np.where(factor > 0, sub_vol / factor, np.nan)
+            cum_a = np.r_[0.0, np.cumsum(sub_amt)]
+            cum_v = np.r_[0.0, np.cumsum(vol_adj)]
+            a_sum = cum_a[seg_starts + seg_len] - cum_a[seg_starts]
+            v_sum = cum_v[seg_starts + seg_len] - cum_v[seg_starts]
+            ma = a_sum / v_sum
+
+        seg_close = sub_close[seg_last]
+        seg_open_close = sub_close[seg_starts]        # 窗口第一根收盘
+        with np.errstate(divide="ignore", invalid="ignore"):
+            bias = np.where(ma > 0, (seg_close - ma) / ma * 100.0, np.nan)
+            bias_c = np.where(seg_close > 0, (seg_close - ma) / seg_close * 100.0, np.nan)
+            pct_window = np.where(
+                seg_open_close > 0, (seg_close / seg_open_close - 1.0) * 100.0, np.nan
+            )
+
+        on_anchor = sub_date[seg_last] == anchor
+        has_all = seg_len == window
+        valid = cat_ok & on_anchor & has_all & np.isfinite(bias)
+        pool = cat_ok
+        n_pool = int(pool.sum())
+        n_not_on_anchor = int((pool & (seg_len > 0) & ~on_anchor).sum())
+        n_short = int((pool & on_anchor & ~has_all).sum())
+
+        idx = np.flatnonzero(valid)
+        vals = bias[idx]
+        vals_c = bias_c[idx]
+        amounts = sub_amt[seg_last][idx]
+        if idx.size == 0:
+            return {"ok": False, "rows": [], "hist": [],
+                    "reason": f"{ymd_to_iso(anchor)} 没有满足条件的标的"
+                              f"（窗口 {window} 根）"}
+
+        # --- 5) 区间统计 + 平均值 ----------------------------------------
+        hist = self._bias_hist(vals, amounts)
+        hist_c = self._bias_hist(vals_c, amounts)
+        metrics = self._bias_metrics(vals, amounts)
+        metrics_c = self._bias_metrics(vals_c, amounts)
+
+        board_rows: List[Dict[str, Any]] = []
+        for b in BOARD_ORDER:
+            if b not in boards:
+                continue
+            m = np.fromiter((board_of(str(cats[k])) == b for k in idx),
+                            dtype=bool, count=idx.size)
+            if not m.any():
+                continue
+            st = self._bias_metrics(vals[m], amounts[m])
+            board_rows.append({
+                "board": b,
+                "n": st["n"],
+                "mean": st["mean"],
+                "median": st["median"],
+                "pos_ratio": st["pos_ratio"],
+                "amount_yi": round(float(amounts[m].sum()) / 1e8, 2),
+            })
+
+        # --- 6) 明细 ------------------------------------------------------
+        mcap = np.array([self.shares.mcap_yi(str(cats[k]), float(seg_close[k]))
+                         for k in idx], dtype="object")
+        inds = {str(c): (self.industries.get(c) or {"l1": None, "l2": None, "l3": None})
+                for c in {str(cats[k]) for k in idx}}
+        order = np.argsort(-vals, kind="stable")      # 乖离度从高到低
+        cap = order[:max_rows]
+        out: List[Dict[str, Any]] = []
+        for j in cap:
+            k = int(idx[j])
+            code = str(cats[k])
+            ind = inds.get(code) or {"l1": None, "l2": None, "l3": None}
+            nm = cat_names[k] or code.split(".")[0]
+            out.append({
+                "code": code,
+                "symbol": code.split(".")[0],
+                "name": nm,
+                "market": split_code(code)[1].upper(),
+                "board": board_of(code),
+                "is_st": is_st_name(nm),
+                "close": round(float(seg_close[k]), 2),
+                "ma": round(float(ma[k]), 3),
+                "bias": round(float(bias[k]), 3),
+                "bias_close": round(float(bias_c[k]), 3),
+                "pct_window": round(float(pct_window[k]), 2),
+                "amount": round(float(sub_amt[seg_last][k]), 0),
+                "amount_yi": fmt_amount_yi(sub_amt[seg_last][k]),
+                "float_mcap_yi": mcap[j],
+                "industry_l1": ind["l1"],
+                "industry_l2": ind["l2"],
+                "industry_l3": ind["l3"],
+                "date": ymd_to_iso(anchor),
+            })
+
+        conditions = [
+            f"样本：{ymd_to_iso(anchor)} 有 K 线、且窗口内满 {window} 根的 A 股正股，"
+            f"共 {int(idx.size)} 只（全池 {n_pool}，锚点日停牌 {n_not_on_anchor}，"
+            f"窗口不足 {n_short}）",
+            f"乖离度 = (收盘 − MA{window}) / MA{window} × 100"
+            "（主口径；另给 ÷收盘 的对照口径）",
+            f"MA{window} = Σ成交额 / Σ(成交量 ÷ 复权因子)，成交额加权、前复权到锚点日",
+            "因子来自通达信 gbbq 除权除息表；无除权事件的股票因子恒为 1",
+            "停牌（锚点日无 K 线）与上市不足 "
+            f"{window} 根的新股不入样本",
+            f"板块：{'/'.join(boards)}",
+            f"交易所：{'/'.join(m.upper() for m in markets)}",
+            "剔除 ST/退市" if exclude_st else "含 ST/退市标的",
+        ]
+        warnings: List[str] = []
+        if not adjusted:
+            warnings.append("未找到除权除息数据（div_factors 为空）→ 本次退化为不复权直算，"
+                            "跨除权日的乖离度会有假跳空")
+        if n_not_on_anchor:
+            warnings.append(f"{n_not_on_anchor} 只标的在 {ymd_to_iso(anchor)} 停牌/无行情，已剔除")
+        if n_short:
+            warnings.append(f"{n_short} 只标的窗口内不足 {window} 根 K 线（新股/长期停牌），已剔除")
+        warnings.append("平均值为简单算术平均；成交额加权平均在大市值股上权重更高，两者并列给出")
+
+        return {
+            "ok": True,
+            "date": ymd_to_iso(anchor),
+            "anchor": anchor,
+            "window": window,
+            "adjusted": adjusted,
+            "factor_codes": n_factor_codes,
+            "universe": {
+                "total": n_pool,
+                "valid": int(idx.size),
+                "not_on_anchor": n_not_on_anchor,
+                "insufficient": n_short,
+            },
+            "metrics": metrics,
+            "metrics_close": metrics_c,
+            "hist": hist,
+            "hist_close": hist_c,
+            "board_summary": board_rows,
+            "rows": out,
+            "rows_count": int(idx.size),
+            "truncated": int(idx.size) > max_rows,
+            "conditions": conditions,
+            "warnings": warnings,
+            "date_min": date_min,
+            "date_max": date_max,
+            "boards": boards,
+            "markets": markets,
+            "exclude_st": bool(exclude_st),
+            "elapsed": round(time.perf_counter() - t_start, 3),
+        }
+
+    #: 乖离度区间边界（%）。中间 5 个点步长 5，两端放宽到 10 —— 熊市里质量
+    #: 集中在负值区，区间越远越没必要细分。
+    BIAS_EDGES = (None, -50, -40, -30, -25, -20, -15, -10, -5, 0,
+                  5, 10, 15, 20, 25, 30, 40, 50, None)
+
+    @classmethod
+    def _bias_hist(cls, vals: np.ndarray, amounts: np.ndarray) -> List[Dict[str, Any]]:
+        """按 :data:`BIAS_EDGES` 分桶（左闭右开，首尾开口）。"""
+        out: List[Dict[str, Any]] = []
+        n = int(vals.size)
+        for i in range(len(cls.BIAS_EDGES) - 1):
+            lo, hi = cls.BIAS_EDGES[i], cls.BIAS_EDGES[i + 1]
+            if lo is None:
+                mask = vals < hi
+                label = f"< {hi:d}%"
+            elif hi is None:
+                mask = vals >= lo
+                label = f"≥ {lo:d}%"
+            else:
+                mask = (vals >= lo) & (vals < hi)
+                label = f"{lo:d}% ~ {hi:d}%"
+            cnt = int(mask.sum())
+            out.append({
+                "lo": lo,
+                "hi": hi,
+                "label": label,
+                "n": cnt,
+                "ratio": round(cnt / n, 4) if n else 0.0,
+                "amount_yi": round(float(amounts[mask].sum()) / 1e8, 2) if cnt else 0.0,
+            })
+        return out
+
+    @staticmethod
+    def _bias_metrics(vals: np.ndarray, amounts: np.ndarray) -> Dict[str, Any]:
+        """均值 / 中位数 / 分位 / 正负占比 / 成交额加权均值。"""
+        n = int(vals.size)
+        if n == 0:
+            return {"n": 0}
+        p = np.percentile(vals, [10, 25, 75, 90])
+        total_amt = float(amounts.sum())
+        weighted = float((vals * amounts).sum() / total_amt) if total_amt > 0 else None
+        return {
+            "n": n,
+            "mean": round(float(vals.mean()), 3),
+            "median": round(float(np.median(vals)), 3),
+            "weighted_mean": None if weighted is None else round(weighted, 3),
+            "std": round(float(vals.std(ddof=1)), 3) if n > 1 else 0.0,
+            "min": round(float(vals.min()), 3),
+            "max": round(float(vals.max()), 3),
+            "p10": round(float(p[0]), 3),
+            "p25": round(float(p[1]), 3),
+            "p75": round(float(p[2]), 3),
+            "p90": round(float(p[3]), 3),
+            "pos_ratio": round(float((vals > 0).mean()), 4),
+            "neg_ratio": round(float((vals < 0).mean()), 4),
+            "over20_ratio": round(float((vals > 20).mean()), 4),
+            "under20_ratio": round(float((vals < -20).mean()), 4),
+        }
+
+    # ------------------------------------------------------------------
+    # 市场情绪统计（涨停 / 跌停 / 炸板 / 昨涨停今溢价 / 最高板与板块）
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _prem_stats(
+        ro: np.ndarray,
+        rc: np.ndarray,
+        lu: np.ndarray,
+        ld: np.ndarray,
+        idx: np.ndarray,
+    ) -> Dict[str, Any]:
+        """「昨日涨停股今日表现」的一小组统计（``idx`` 为今日有行情的 cohort 行号）。"""
+        if idx.size == 0:
+            return {
+                "n": 0, "prem_open": None, "prem_close": None,
+                "prem_open_median": None, "prem_close_median": None,
+                "high_open_ratio": None, "red_ratio": None,
+                "promote_n": 0, "limit_down": 0, "big_loss": 0, "big_loss_ratio": None,
+            }
+        o = ro[idx]
+        c = rc[idx]
+        o = o[np.isfinite(o)]
+        c = c[np.isfinite(c)]
+        return {
+            "n": int(idx.size),
+            "prem_open": round(float(o.mean()), 3) if o.size else None,
+            "prem_close": round(float(c.mean()), 3) if c.size else None,
+            "prem_open_median": round(float(np.median(o)), 3) if o.size else None,
+            "prem_close_median": round(float(np.median(c)), 3) if c.size else None,
+            "high_open_ratio": round(float((o > 0).mean()), 4) if o.size else None,
+            "red_ratio": round(float((c > 0).mean()), 4) if c.size else None,
+            "promote_n": int(lu[idx].sum()),
+            "limit_down": int(ld[idx].sum()),
+            "big_loss": int((c <= -5.0).sum()) if c.size else 0,
+            "big_loss_ratio": round(float((c <= -5.0).mean()), 4) if c.size else None,
+        }
+
+    def sentiment(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """市场情绪复盘：涨停 / 跌停家数、炸板率、昨涨停今日溢价率、最高板与板块分布。
+
+        涨跌停判定、封板形态、连板数与 :meth:`streaks` **同一套口径**
+        （``limits.limit_masks`` / ``seal_shape`` + 同一套向量化连板算法），
+        所以本页的「涨停家数 / 最高板」与连板梯队页天然对得上。
+
+        除当日横截面外，还把「前一交易日涨停股在统计日的表现」与「最近 ``days``
+        个交易日的情绪趋势」一起算出来，并给走势折线图附一份 ``cycle_history``
+        （最近 ``cycle_days`` 个交易日的周期分与当日原始指标）。
+
+        全部指标只依赖「每只股票截至锚点日的最后 ``win_len`` 根 K 线」这一块窗口 ——
+        其中 ``win_len = max(60, days+59, cycle_days+59)``：多留 59 根是为了让
+        走势 / 趋势**最早那天**的连板数也能完整回溯 60 根（与 :meth:`streaks` 的
+        默认 ``window=60`` 同口径），而不是在窗口起点被截断。与全历史逐日重算等价。
+
+        **溢价率口径**（单位 %）::
+
+            开盘溢价 = (今开 − 昨收) / 昨收 × 100
+            收盘溢价 = (今收 − 昨收) / 昨收 × 100     # 含今日继续涨停的
+
+        基准「昨收」= 该股在**前一交易日**的未复权收盘价（与涨停判定同一基准）。
+        ``昨涨停`` = 前一交易日涨停的股票（按当日实际交易日匹配，停牌股不算）。
+        今日停牌的昨涨停股不进溢价率均值 / 晋级只数，但仍计入「昨日涨停家数」与
+        晋级率分母（``prem_missing`` 单独报数）。
+
+        :param params: ``date``（统计交易日，空 = 最新）/ ``days``（趋势天数 5~60）/
+            ``cycle_days``（周期走势图回看交易日数 20~250，默认 120）/
+            ``boards`` / ``markets`` / ``exclude_st``（默认 False）/ ``st_limit``
+            （ST 按 5% 判定，默认 False，理由同 :meth:`streaks`）
+        """
+        t_start = time.perf_counter()
+        days = max(5, min(60, int(params.get("days") or 20)))
+        cycle_days = max(20, min(250, int(params.get("cycle_days") or 120)))
+        st_limit = bool(params.get("st_limit") or False)
+        exclude_st = bool(params.get("exclude_st") or False)
+
+        markets = params.get("markets")
+        markets = list(MARKET_ORDER) if markets is None else [
+            m.lower() for m in as_multi(markets)
+        ]
+        unknown_m = [m for m in markets if m not in MARKET_ORDER]
+        if unknown_m or not markets:
+            return {"ok": False, "rows": [], "trend": [],
+                    "reason": f"交易所取值非法 {unknown_m or markets}"
+                              f"（可选：{'/'.join(MARKET_ORDER)}）"}
+        boards = params.get("boards")
+        boards = list(BOARD_ORDER) if boards is None else as_multi(boards)
+        if not boards:
+            return {"ok": False, "rows": [], "trend": [], "reason": "未选择任何板块"}
+        unknown_b = [b for b in boards if b not in BOARD_ORDER]
+        if unknown_b:
+            return {"ok": False, "rows": [], "trend": [],
+                    "reason": f"未知板块 {unknown_b}（可选：{'/'.join(BOARD_ORDER)}）"}
+
+        df = self.bars()
+        if len(df) == 0:
+            return {"ok": False, "rows": [], "trend": [],
+                    "reason": "本地行情缓存为空，请先点『刷新数据』"}
+        all_dates = self.all_dates()
+        if len(all_dates) == 0:
+            return {"ok": False, "rows": [], "trend": [], "reason": "没有可用交易日"}
+
+        date_min = ymd_to_iso(int(all_dates[0]))
+        date_max = ymd_to_iso(int(all_dates[-1]))
+        raw_date = params.get("date")
+        if raw_date:
+            d = iso_to_ymd(str(raw_date))
+            if not np.isin(d, all_dates):
+                return {
+                    "ok": False, "rows": [], "trend": [],
+                    "reason": f"{ymd_to_iso(d)} 不是本地数据里的交易日"
+                              f"（可选范围 {date_min} ~ {date_max}）",
+                    "date_out_of_range": True, "date_min": date_min, "date_max": date_max,
+                }
+            anchor = int(d)
+        else:
+            anchor = int(all_dates[-1])
+        at = int(np.searchsorted(all_dates, anchor))
+        prev_date = int(all_dates[at - 1]) if at > 0 else None
+
+        # --- 1) 类别层过滤（交易所 / 板块 / ST） --------------------------
+        # +59：最早那天的连板数也要能完整回溯 60 根（别在窗口起点被截断）
+        win_len = max(STREAK_WINDOW, days + STREAK_WINDOW - 1,
+                      cycle_days + STREAK_WINDOW - 1)
+        win = self._streak_window(anchor, win_len)
+        rows_, cat_arr, pos = win["rows"], win["cat"], win["pos"]
+        seg_len_row = win["seg_len"]
+        if rows_.size == 0:
+            return {"ok": False, "rows": [], "trend": [], "reason": "窗口内没有行情数据"}
+
+        cats = df["code"].cat.categories
+        n_cat = len(cats)
+        cat_names = [self.names.get(c) or "" for c in cats]
+        cat_ok = np.ones(n_cat, dtype=bool)
+        cat_ok &= np.fromiter(
+            (is_a_share(c) for c in cats), dtype=bool, count=n_cat
+        )
+        if len(markets) < len(MARKET_ORDER):
+            mset = set(markets)
+            cat_ok &= np.fromiter(
+                (split_code(c)[1] in mset for c in cats), dtype=bool, count=n_cat
+            )
+        if len(boards) < len(BOARD_ORDER):
+            bmap = self.board_map(list(cats))
+            allowed = set(boards)
+            cat_ok &= np.fromiter(
+                (bmap.get(c) in allowed for c in cats), dtype=bool, count=n_cat
+            )
+        if exclude_st:
+            cat_ok &= np.fromiter(
+                (not is_st_or_delisting(n) for n in cat_names), dtype=bool, count=n_cat
+            )
+
+        # --- 2) 取窗口、算涨跌停 / 封板形态 / 连板数 -----------------------
+        sub = df.iloc[rows_]
+        date_raw = sub["date"].to_numpy()
+        close = sub["close"].to_numpy(dtype="float64")
+        open_ = sub["open"].to_numpy(dtype="float64")
+        high = sub["high"].to_numpy(dtype="float64")
+        low = sub["low"].to_numpy(dtype="float64")
+        amount = sub["amount"].to_numpy(dtype="float64")
+        volume = sub["volume"].to_numpy(dtype="float64")
+        di = np.searchsorted(all_dates, date_raw).astype("int64")
+        n = rows_.size
+
+        prev = np.full(n, np.nan)
+        if n > 1:
+            prev[1:] = np.where(pos[1:] > 0, close[:-1], np.nan)
+        is_ipo = rows_ == win["starts"][cat_arr]
+        factors = np.fromiter(
+            (limit_factor(c, cat_names[i], st_limit) for i, c in enumerate(cats)),
+            dtype="int64", count=n_cat,
+        )
+        factor_row = factors[cat_arr]
+        lu, tu, ld = limit_masks(close, high, low, prev, factor_row, is_ipo)
+        seal = seal_shape(lu, open_, low, prev, factor_row)
+
+        gp = np.arange(n, dtype="int64")
+        boundary = (~lu) | (pos == 0)
+        streak_all = np.where(
+            boundary, 0, gp - np.maximum.accumulate(np.where(boundary, gp, -1))
+        )
+        cat_in = cat_ok[cat_arr]
+        capped = ((pos == seg_len_row - 1) & lu
+                  & (streak_all >= seg_len_row - 1) & (seg_len_row >= win_len))
+
+        # 价格统一换成「分」整数再比大小 / 算收益率：缓存是 float32，
+        # 直接用浮点比值会让「今开 == 昨收」这种平开被 1e-7 的噪声判成高开。
+        def _cents(x: np.ndarray) -> np.ndarray:
+            a = np.nan_to_num(np.asarray(x, dtype="float64"),
+                              nan=0.0, posinf=0.0, neginf=0.0)
+            return np.rint(a * 100.0).astype("int64")
+
+        close_c = _cents(close)
+        open_c = _cents(open_)
+        prev_ok = np.isfinite(prev) & (prev > 0)
+        prev_c = _cents(np.where(prev_ok, prev, 0.0))
+
+        # --- 3) 逐日聚合 ---------------------------------------------------
+        # base 区间 = 趋势区间（近 days 日）与周期走势区间（近 cycle_days 日）的并：
+        # trend 只给最后 days 天，cycle_history 给最后 cycle_days 天（走势折线图用）。
+        # 窗口长度同步取 max(60, days+2, cycle_days+2)：走势最早那天的「昨日涨停」
+        # 以及它自己的前收都还在这只股票的窗口里（与全历史逐日重算等价）。
+        trend_start = max(0, at - days + 1)
+        hist_start = max(0, at - cycle_days + 1)
+        base_start = min(trend_start, hist_start)
+        n_base = at - base_start + 1
+        trend_di = np.arange(trend_start, at + 1)
+        n_days = int(trend_di.size)
+        trend_off = trend_start - base_start     # trend 第 1 天在 base 里的下标
+        in_base = cat_in & (di >= base_start) & (di <= at)
+
+        def _cnt(mask: np.ndarray) -> np.ndarray:
+            return np.bincount(
+                di[mask] - base_start, minlength=n_base
+            ).astype("int64")
+
+        lu_d = _cnt(lu & in_base)
+        tu_d = _cnt(tu & in_base)
+        ld_d = _cnt(ld & in_base)
+        ow_d = _cnt((seal == "一字板") & lu & in_base)
+        adv_d = _cnt(in_base & prev_ok & (close_c > prev_c))
+        dec_d = _cnt(in_base & prev_ok & (close_c < prev_c))
+        flat_d = _cnt(in_base & prev_ok & (close_c == prev_c))
+        ms_d = np.zeros(n_base, dtype="int64")
+        m_lu = in_base & lu
+        if m_lu.any():
+            np.maximum.at(ms_d, di[m_lu] - base_start, streak_all[m_lu])
+
+        # 「昨日涨停」的行间连接：同一只股票相邻两行、且日期正好差 1 个交易日。
+        # 停牌股的前一行不是昨天 → 不算「昨日涨停」（否则会拿几天前的涨停冒充）。
+        is_prev_day = np.zeros(n, dtype=bool)
+        if n > 1:
+            is_prev_day[1:] = (pos[1:] > 0) & (di[1:] == di[:-1] + 1)
+        yday_lu = np.zeros(n, dtype=bool)
+        if n > 1:
+            yday_lu[1:] = is_prev_day[1:] & lu[:-1]
+        yday_streak = np.zeros(n, dtype="int64")
+        if n > 1:
+            yday_streak[1:] = np.where(is_prev_day[1:], streak_all[:-1], 0)
+        base_c = np.zeros(n, dtype="int64")
+        if n > 1:
+            base_c[1:] = np.where(is_prev_day[1:], close_c[:-1], 0)
+
+        # 溢价率（%），只在「昨日涨停 & 今日有行情 & 价格有效」的行上非 NaN
+        ro = np.full(n, np.nan)
+        rc = np.full(n, np.nan)
+        m_ret = cat_in & yday_lu & (base_c > 0)
+        m_ro = m_ret & (open_c > 0)
+        m_rc = m_ret & (close_c > 0)
+        ro[m_ro] = (open_c[m_ro] / base_c[m_ro] - 1.0) * 100.0
+        rc[m_rc] = (close_c[m_rc] / base_c[m_rc] - 1.0) * 100.0
+
+        cohort = cat_in & yday_lu & (di >= base_start)
+        coh_idx = np.flatnonzero(cohort)
+        coh_day = (di[coh_idx] - base_start) if coh_idx.size else np.empty(0, "int64")
+
+        # 每个 base 日的「昨日涨停家数 / 昨日跌停家数」（= 前一个交易日的涨停/跌停数）
+        prev_lu_d = np.zeros(n_base, dtype="int64")
+        prev_ld_d = np.zeros(n_base, dtype="int64")
+        if base_start > 0:
+            ps = base_start - 1
+            m_prev = cat_in & (di >= ps) & (di <= at - 1)
+            prev_lu_d = np.bincount(
+                di[m_prev & lu] - ps, minlength=n_base
+            )[:n_base].astype("int64")
+            prev_ld_d = np.bincount(
+                di[m_prev & ld] - ps, minlength=n_base
+            )[:n_base].astype("int64")
+
+        trend: List[Dict[str, Any]] = []
+        cycle_history: List[Dict[str, Any]] = []
+        for bi in range(n_base):
+            sel = coh_idx[coh_day == bi]
+            ps_i = self._prem_stats(ro, rc, lu, ld, sel)
+            denom = int(lu_d[bi] + tu_d[bi])
+            prev_lu_i = int(prev_lu_d[bi])
+            item = {
+                "date": ymd_to_iso(int(all_dates[base_start + bi])),
+                "limit_up": int(lu_d[bi]),
+                "touched_up": int(tu_d[bi]),
+                "limit_down": int(ld_d[bi]),
+                "one_word": int(ow_d[bi]),
+                "broken_rate": round(float(tu_d[bi]) / denom, 4) if denom else None,
+                "seal_rate": round(float(lu_d[bi]) / denom, 4) if denom else None,
+                "prev_limit_up": prev_lu_i,
+                "prem_n": ps_i["n"],
+                "prem_open": ps_i["prem_open"],
+                "prem_close": ps_i["prem_close"],
+                "promotion": (round(ps_i["promote_n"] / prev_lu_i, 4)
+                              if prev_lu_i else None),
+                "advance": int(adv_d[bi]),
+                "decline": int(dec_d[bi]),
+                "flat": int(flat_d[bi]),
+                "max_streak": int(ms_d[bi]),
+            }
+            # 情绪周期（逐日）：与当日指标同一套口径
+            cy_i = cycle_index(
+                limit_up=item["limit_up"], limit_down=item["limit_down"],
+                broken_rate=item["broken_rate"], prem_close=item["prem_close"],
+                advance=item["advance"], decline=item["decline"],
+                max_streak=item["max_streak"],
+            )
+            ch = {
+                "date": item["date"],
+                "score": cy_i["score"],
+                "phase": cy_i["phase"],
+                "phase_index": cy_i["phase_index"],
+                "delta_1d": None,
+                # 折线图悬停用的当日原始指标（与 score 同一套口径）
+                "limit_up": item["limit_up"],
+                "limit_down": item["limit_down"],
+                "touched_up": item["touched_up"],
+                "broken_rate": item["broken_rate"],
+                "prem_close": item["prem_close"],
+                "promotion": item["promotion"],
+                "advance": item["advance"],
+                "decline": item["decline"],
+                "max_streak": item["max_streak"],
+            }
+            if cycle_history and ch["score"] is not None:
+                prev_sc = cycle_history[-1]["score"]
+                if prev_sc is not None:
+                    ch["delta_1d"] = round(ch["score"] - prev_sc, 1)
+            cycle_history.append(ch)
+            if bi >= trend_off:
+                # trend 只带周期摘要（分数/阶段），明细留在 cycle_history
+                item["cycle"] = {
+                    "score": cy_i["score"],
+                    "phase": cy_i["phase"],
+                    "phase_index": cy_i["phase_index"],
+                }
+                trend.append(item)
+
+        # --- 4) 统计日（锚点）的昨涨停今日表现 -----------------------------
+        today_i = n_base - 1
+        sel_all = coh_idx[coh_day == today_i]
+        sel_first = sel_all[yday_streak[sel_all] == 1]
+        sel_multi = sel_all[yday_streak[sel_all] >= 2]
+        ps_all = self._prem_stats(ro, rc, lu, ld, sel_all)
+        ps_first = self._prem_stats(ro, rc, lu, ld, sel_first)
+        ps_multi = self._prem_stats(ro, rc, lu, ld, sel_multi)
+        prev_lu = int(prev_lu_d[today_i])
+
+        prev_lu_mask = np.zeros(n, dtype=bool)
+        if at > 0:
+            prev_lu_mask = cat_in & lu & (di == at - 1)
+        prev_first_n = int((prev_lu_mask & (streak_all == 1)).sum())
+        prev_multi_n = int((prev_lu_mask & (streak_all >= 2)).sum())
+
+        # --- 5) 统计日样本、涨停明细与板块分布 -----------------------------
+        on_anchor = cat_in & (di == at)
+        n_pool = int(cat_ok.sum())
+        n_on_anchor = int(on_anchor.sum())
+        lu_idx = np.flatnonzero(lu & cat_in & (di == at))
+        if lu_idx.size:
+            order = lu_idx[np.lexsort((-amount[lu_idx], -streak_all[lu_idx]))]
+        else:
+            order = lu_idx
+
+        def _row_of(k: int) -> Dict[str, Any]:
+            k = int(k)
+            code = str(cats[cat_arr[k]])
+            nm = cat_names[cat_arr[k]]
+            ind = self.industries.get(code) or {"l1": None, "l2": None, "l3": None}
+            cpts = self.concepts.get(code) or []
+            fsh = self.shares.get(code)
+            cl = float(close[k])
+            mcap = self.shares.mcap_yi(code, cl)
+            st = int(streak_all[k])
+            pct = None
+            if prev_ok[k] and prev_c[k] > 0:
+                pct = float(close_c[k]) / float(prev_c[k]) - 1.0
+            return {
+                "code": code,
+                "symbol": code.split(".")[0],
+                "name": nm or code.split(".")[0],
+                "market": split_code(code)[1].upper(),
+                "board": board_of(code),
+                "streak": st,
+                "streak_label": f"{st}连板" if st > 1 else "首板",
+                "seal": str(seal[k]),
+                "limit_factor": int(factor_row[k]),
+                "limit_rate": factor_label(int(factor_row[k])),
+                "is_st": is_st_name(nm),
+                "is_delisting": "退" in nm,
+                "date": ymd_to_iso(int(date_raw[k])),
+                "close": round(cl, 2),
+                "open": round(float(open_[k]), 2),
+                "high": round(float(high[k]), 2),
+                "low": round(float(low[k]), 2),
+                "pct_change": None if pct is None else round(pct, 5),
+                "amount": round(float(amount[k]), 0),
+                "amount_yi": fmt_amount_yi(amount[k]),
+                "volume_hand": round(float(volume[k]) / 100.0, 0),
+                "float_shares_yi": None if fsh is None else round(fsh / 1e8, 3),
+                "float_mcap_yi": None if mcap is None else round(float(mcap), 2),
+                "industry_l1": ind["l1"],
+                "industry_l2": ind["l2"],
+                "industry_l3": ind["l3"],
+                "concepts": cpts,
+                "concept_n": len(cpts),
+                "capped": bool(capped[k]),
+            }
+
+        rows = [_row_of(int(k)) for k in order]
+        n_lu = len(rows)
+
+        ind_groups: Dict[str, Dict[str, Any]] = {}
+        cpt_groups: Dict[str, Dict[str, Any]] = {}
+        bd_groups: Dict[str, Dict[str, Any]] = {}
+        ind_unmapped = 0
+        cpt_unmapped = 0
+        for k in order:
+            k = int(k)
+            code = str(cats[cat_arr[k]])
+            amt = float(amount[k])
+            ind = self.industries.get(code) or {}
+            l2 = ind.get("l2")
+            if l2:
+                g = ind_groups.setdefault(
+                    l2, {"l2": l2, "n": 0, "multi": 0, "amount": 0.0}
+                )
+                g["n"] += 1
+                g["amount"] += amt
+                if streak_all[k] >= 2:
+                    g["multi"] += 1
+            else:
+                ind_unmapped += 1
+            cpts = self.concepts.get(code) or []
+            if not cpts:
+                cpt_unmapped += 1
+            for c in cpts:
+                g = cpt_groups.setdefault(c, {"concept": c, "n": 0, "amount": 0.0})
+                g["n"] += 1
+                g["amount"] += amt
+            b = board_of(code)
+            g = bd_groups.setdefault(b, {"board": b, "n": 0, "amount": 0.0})
+            g["n"] += 1
+            g["amount"] += amt
+
+        industry_summary = sorted(
+            ({
+                "l2": g["l2"], "n": g["n"], "multi": g["multi"],
+                "ratio": round(g["n"] / n_lu, 4) if n_lu else 0.0,
+                "amount_yi": round(g["amount"] / 1e8, 2),
+            } for g in ind_groups.values()),
+            key=lambda x: (-x["n"], -x["amount_yi"], x["l2"]),
+        )
+        concept_summary = sorted(
+            ({
+                "concept": g["concept"], "n": g["n"],
+                "ratio": round(g["n"] / n_lu, 4) if n_lu else 0.0,
+                "amount_yi": round(g["amount"] / 1e8, 2),
+            } for g in cpt_groups.values()),
+            key=lambda x: (-x["n"], -x["amount_yi"], x["concept"]),
+        )
+        board_summary = []
+        for b in BOARD_ORDER:
+            g = bd_groups.get(b)
+            if not g:
+                continue
+            board_summary.append({
+                "board": b,
+                "n": g["n"],
+                "ratio": round(g["n"] / n_lu, 4) if n_lu else 0.0,
+                "amount_yi": round(g["amount"] / 1e8, 2),
+            })
+
+        # --- 6) 昨日涨停股今日表现明细 -------------------------------------
+        yday_idx = np.flatnonzero(prev_lu_mask)
+        yrows: List[Dict[str, Any]] = []
+        for k in yday_idx:
+            k = int(k)
+            code = str(cats[cat_arr[k]])
+            nm = cat_names[cat_arr[k]]
+            ind = self.industries.get(code) or {"l1": None, "l2": None, "l3": None}
+            st = int(streak_all[k])
+            has_today = (k + 1 < n) and bool(is_prev_day[k + 1])
+            base = float(close_c[k]) / 100.0 if close_c[k] > 0 else float(close[k])
+            item: Dict[str, Any] = {
+                "code": code,
+                "symbol": code.split(".")[0],
+                "name": nm or code.split(".")[0],
+                "is_st": is_st_name(nm),
+                "board": board_of(code),
+                "industry_l1": ind["l1"],
+                "industry_l2": ind["l2"],
+                "industry_l3": ind["l3"],
+                "yday_streak": st,
+                "yday_streak_label": f"{st}连板" if st > 1 else "首板",
+                "yday_seal": str(seal[k]),
+                "yday_close": round(base, 2),
+                "yday_amount_yi": fmt_amount_yi(amount[k]),
+                "date": ymd_to_iso(anchor),
+                "suspended": not has_today,
+                "today_open": None,
+                "today_close": None,
+                "open_prem": None,
+                "close_prem": None,
+                "today_limit_up": False,
+                "today_limit_down": False,
+                "today_touched": False,
+                "today_seal": "",
+                "today_state": "停牌",
+                "amount_yi": None,
+                "float_mcap_yi": None,
+                "concepts": self.concepts.get(code) or [],
+            }
+            if has_today:
+                j = k + 1
+                op = float(ro[j]) if np.isfinite(ro[j]) else None
+                cp = float(rc[j]) if np.isfinite(rc[j]) else None
+                mcap = self.shares.mcap_yi(code, float(close[j]))
+                if lu[j]:
+                    state_txt, seal_txt = "涨停", str(seal[j])
+                elif ld[j]:
+                    state_txt, seal_txt = "跌停", ""
+                elif tu[j]:
+                    state_txt, seal_txt = "炸板", ""
+                elif cp is None:
+                    state_txt, seal_txt = "—", ""
+                elif cp > 0:
+                    state_txt, seal_txt = "红盘", ""
+                elif cp < 0:
+                    state_txt, seal_txt = "绿盘", ""
+                else:
+                    state_txt, seal_txt = "平盘", ""
+                item.update({
+                    "today_open": round(float(open_[j]), 2),
+                    "today_close": round(float(close[j]), 2),
+                    "open_prem": None if op is None else round(op, 3),
+                    "close_prem": None if cp is None else round(cp, 3),
+                    "today_limit_up": bool(lu[j]),
+                    "today_limit_down": bool(ld[j]),
+                    "today_touched": bool(tu[j]),
+                    "today_seal": seal_txt,
+                    "today_state": state_txt,
+                    "amount_yi": fmt_amount_yi(amount[j]),
+                    "float_mcap_yi": None if mcap is None else round(float(mcap), 2),
+                })
+            yrows.append(item)
+        # 默认按今日收盘溢价降序（停牌 / 无溢价的沉底）
+        yrows.sort(key=lambda r: (r["close_prem"] is None, -(r["close_prem"] or 0.0)))
+
+        # --- 7) 指标汇总 / 文案 --------------------------------------------
+        denom = n_lu + int(tu_d[today_i])
+        max_streak = int(streak_all[order[0]]) if n_lu else 0
+        max_streak_count = (
+            int((streak_all[order] == max_streak).sum()) if n_lu else 0
+        )
+        promo_n = int(ps_all["promote_n"])
+        promotion = round(promo_n / prev_lu, 4) if prev_lu else None
+        metrics = {
+            "limit_up": n_lu,
+            "touched_up": int(tu_d[today_i]),
+            "limit_down": int(ld_d[today_i]),
+            "one_word": int(ow_d[today_i]),
+            "broken_rate": round(float(tu_d[today_i]) / denom, 4) if denom else None,
+            "seal_rate": round(float(n_lu) / denom, 4) if denom else None,
+            "advance": int(adv_d[today_i]),
+            "decline": int(dec_d[today_i]),
+            "flat": int(flat_d[today_i]),
+            "max_streak": max_streak,
+            "max_streak_count": max_streak_count,
+            "max_streak_name": rows[0]["name"] if rows else None,
+            "max_streak_code": rows[0]["code"] if rows else None,
+            "prev_limit_up": prev_lu,
+            "prev_limit_down": int(prev_ld_d[today_i]),
+            "promote_n": promo_n,
+            "promotion": promotion,
+            # 昨涨停今日表现（全部 = 昨首板 + 昨连板）
+            "prem_n": ps_all["n"],
+            "prem_missing": prev_lu - ps_all["n"],
+            "prem_open": ps_all["prem_open"],
+            "prem_close": ps_all["prem_close"],
+            "prem_open_median": ps_all["prem_open_median"],
+            "prem_close_median": ps_all["prem_close_median"],
+            "high_open_ratio": ps_all["high_open_ratio"],
+            "red_ratio": ps_all["red_ratio"],
+            "prem_limit_down": ps_all["limit_down"],
+            "prem_big_loss": ps_all["big_loss"],
+            "prem_big_loss_ratio": ps_all["big_loss_ratio"],
+        }
+        prem_groups = [
+            {"key": "all", "label": "昨日涨停合计", "prev_n": prev_lu,
+             "promotion": promotion, **ps_all},
+            {"key": "first", "label": "昨日首板", "prev_n": prev_first_n,
+             "promotion": (round(ps_first["promote_n"] / prev_first_n, 4)
+                           if prev_first_n else None), **ps_first},
+            {"key": "multi", "label": "昨日连板", "prev_n": prev_multi_n,
+             "promotion": (round(ps_multi["promote_n"] / prev_multi_n, 4)
+                           if prev_multi_n else None), **ps_multi},
+        ]
+
+        # --- 7.1) 情绪周期指数（0~100）：6 项分项固定刻度加权 + 单日/5日变化 --
+        cycle = cycle_index(
+            limit_up=metrics["limit_up"], limit_down=metrics["limit_down"],
+            broken_rate=metrics["broken_rate"], prem_close=metrics["prem_close"],
+            advance=metrics["advance"], decline=metrics["decline"],
+            max_streak=metrics["max_streak"],
+        )
+        # 单日 / 5 日变化取周期走势序列（cycle_history，不受趋势图 days 影响）
+        if cycle["score"] is not None and len(cycle_history) >= 2:
+            prev_sc = cycle_history[-2]["score"]
+            if prev_sc is not None:
+                cycle["delta_1d"] = round(cycle["score"] - prev_sc, 1)
+        if cycle["score"] is not None and len(cycle_history) >= 6:
+            base_sc = cycle_history[-6]["score"]
+            if base_sc is not None:
+                cycle["delta_5d"] = round(cycle["score"] - base_sc, 1)
+        cycle["direction"] = cycle_direction(cycle["delta_1d"])
+        metrics["cycle_score"] = cycle["score"]
+        metrics["cycle_phase"] = cycle["phase"]
+
+        weekday_txt = "一二三四五六日"[datetime.strptime(
+            ymd_to_iso(anchor), "%Y-%m-%d").weekday()]
+        conditions = [
+            f"统计日 {ymd_to_iso(anchor)}（周{weekday_txt}）· 基数日（昨收）"
+            f"{ymd_to_iso(prev_date) if prev_date else '无'} · 板块 {'/'.join(boards)}"
+            f" · {'剔除 ST/退市' if exclude_st else '含 ST/退市标的'}",
+            f"样本：A 股正股 {n_on_anchor} 只（全池 {n_pool}，统计日停牌/无行情 "
+            f"{n_pool - n_on_anchor}）· 交易所 {'/'.join(m.upper() for m in markets)}",
+            "涨停 = 收盘 ≥ 涨停价（按分整数四舍五入：主板 10% / 创业板·科创板 20% / "
+            "北交所 30%" + ("，主板 ST 5%" if st_limit else "，ST 按常规板近似") + "）",
+            "炸板 = 盘中最高触及涨停价但收盘未封住；炸板率 = 炸板 ÷ (涨停 + 炸板)，"
+            "封板率 = 1 − 炸板率",
+            "昨涨停今日溢价率 = 前一交易日涨停股今日相对昨收的涨跌幅"
+            "（开盘用今开、收盘用今收，含继续涨停的）；"
+            "晋级率 = 今日继续涨停只数 ÷ 昨日涨停只数",
+            f"最高板 / 连板数 = 截至统计日连续涨停天数（首板 = 1，回溯 {STREAK_WINDOW} 根）"
+            f" · 情绪趋势 = 最近 {n_days} 个交易日（含统计日）"
+            f" · 周期走势图 = 最近 {n_base} 个交易日（含统计日）",
+            "情绪周期指数（0~100）= 涨停强度 20% + 跌停压力 18% + 封板意愿 14%"
+            "（炸板率反向）+ 赚钱效应 18%（昨涨停今收溢价）+ 涨跌广度 18%"
+            "（上涨 ÷ 涨跌家数）+ 连板高度 12%；各分项按固定刻度线性映射后加权，"
+            "缺失项剔除后按剩余权重归一；走势图曲线逐日按同一公式重算",
+        ]
+        warnings: List[str] = []
+        if int(capped.sum()):
+            warnings.append(
+                f"有 {int(capped.sum())} 只股票在 {win_len} 根窗口内全为涨停，"
+                "其连板数可能被窗口截断"
+            )
+        if metrics["prem_missing"] > 0:
+            warnings.append(
+                f"{metrics['prem_missing']} 只昨日涨停股今日停牌/无行情，"
+                "未计入溢价率均值与晋级只数（仍计入昨日涨停家数）"
+            )
+        warnings.append(CYCLE_NOTE)
+        warnings.append(
+            "溢价率基准为未复权昨收：若昨日涨停股今日除权除息，开盘/收盘溢价会失真"
+        )
+        warnings.append(
+            "已知边界同连板梯队：除权日可能漏判涨停；创业/科创上市前 5 日、"
+            "北交所首日、停牌复牌无涨跌幅限制日可能误判（本口径只剔除上市首日）"
+        )
+        st_n = sum(1 for n_ in cat_names if is_st_name(n_))
+        if st_limit and st_n:
+            warnings.append(
+                f"已按 ST 5% 判定，涉及 {st_n} 只名称含 ST 的标的；本机行情实测"
+                "这批标的的日内带宽多为 10%，若数据源并不含 5% 限制，会多算涨停 —— "
+                "建议关闭该开关"
+            )
+        elif st_n and not st_limit:
+            warnings.append(
+                f"{st_n} 只名称含 ST 的标的按常规板块（10%/20%/30%）判定涨跌停"
+            )
+
+        return {
+            "ok": True,
+            "date": ymd_to_iso(anchor),
+            "anchor": anchor,
+            "prev_date": ymd_to_iso(prev_date) if prev_date else None,
+            "weekday": "一二三四五六日"[datetime.strptime(
+                ymd_to_iso(anchor), "%Y-%m-%d").weekday()],
+            "days": n_days,
+            "cycle_days": n_base,
+            "window": win_len,
+            "universe": {
+                "pool": n_pool,
+                "on_anchor": n_on_anchor,
+                "not_on_anchor": n_pool - n_on_anchor,
+            },
+            "metrics": metrics,
+            "cycle": cycle,
+            "cycle_history": cycle_history,
+            "prem_groups": prem_groups,
+            "highest": rows[0] if rows else None,
+            "industry_summary": industry_summary,
+            "industry_unmapped": ind_unmapped,
+            "concept_summary": concept_summary,
+            "concept_unmapped": cpt_unmapped,
+            "board_summary": board_summary,
+            "trend": trend,
+            "rows": rows,
+            "rows_count": n_lu,
+            "yesterday_rows": yrows,
+            "yesterday_count": len(yrows),
+            "yesterday_missing": sum(1 for r in yrows if r["suspended"]),
+            "conditions": conditions,
+            "warnings": warnings,
+            "date_min": date_min,
+            "date_max": date_max,
+            "boards": boards,
+            "markets": markets,
+            "exclude_st": exclude_st,
+            "st_limit": st_limit,
             "elapsed": round(time.perf_counter() - t_start, 3),
         }
 

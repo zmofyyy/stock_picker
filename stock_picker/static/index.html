@@ -57,6 +57,21 @@
         </svg>
         <span>板块交集</span>
       </button>
+      <button class="tab" data-tab="bias">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 12h4l2.5-6 4 13 2.5-7h5" />
+        </svg>
+        <span>乖离统计</span>
+      </button>
+      <button class="tab" data-tab="sentiment">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4.5 16a7.5 7.5 0 1 1 15 0" />
+          <path d="M12 16l3.6-4.6" />
+          <circle cx="12" cy="16" r="1" />
+          <path d="M4.5 20h15" />
+        </svg>
+        <span>情绪统计</span>
+      </button>
       <button class="tab" data-tab="watchblock">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.9-5.2-2.8-5.2 2.8 1-5.9L3.5 9.7l5.9-.8z" />
@@ -616,6 +631,353 @@
                   <th class="num sortable" data-sort="pct_change" data-label="涨跌幅" title="点击按涨跌幅排序">涨跌幅</th>
                   <th class="num sortable" data-sort="amount_yi" data-label="成交额(亿)" title="点击按成交额排序">成交额(亿)</th>
                   <th class="num sortable" data-sort="float_mcap_yi" data-label="流通市值(亿)" title="点击按流通市值排序">流通市值(亿)</th>
+                  <th class="sortable" data-sort="board" data-label="板块" title="点击按板块排序">板块</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ 乖离统计（全市场横截面） ============ -->
+      <section class="panel" id="panel-bias">
+        <div class="bp-tabs-row">
+          <div class="bp-tabs" id="bsBasisTabs" role="tablist" aria-label="乖离口径">
+            <button type="button" class="bp-tab active" data-basis="ma" role="tab" aria-selected="true"
+                    title="(收盘 − MA) / MA × 100，与通达信内置 BIAS 指标一致">
+              <i></i>÷ 均线 · 标准 BIAS<b></b>
+            </button>
+            <button type="button" class="bp-tab" data-basis="close" role="tab" aria-selected="false"
+                    title="(收盘 − MA) / 收盘 × 100，与本项目 K 线抽屉的「偏离度」附图一致">
+              <i></i>÷ 收盘 · 附图口径<b></b>
+            </button>
+          </div>
+          <span class="bp-tabs-note">两口径只差一个单调映射；切换只换展示口径，不重算</span>
+        </div>
+
+        <div class="card">
+          <div class="filters">
+            <label>窗口 N
+              <input type="number" id="bsWindow" value="250" min="5" max="500" step="10"
+                     title="成本均线的交易日根数（默认 250）" />
+            </label>
+            <label>交易日
+              <span class="date-field">
+                <input type="date" id="bsDate" title="留空＝最新交易日；仅支持交易日" />
+                <button type="button" class="mini" id="bsDateLatest" title="清除，回到最新交易日">最新</button>
+              </span>
+            </label>
+            <label>板块
+              <span class="mk-group">
+                <span class="mk"><input type="checkbox" class="bsBd" value="主板" checked /> 主板</span>
+                <span class="mk"><input type="checkbox" class="bsBd" value="创业板" checked /> 创业板</span>
+                <span class="mk"><input type="checkbox" class="bsBd" value="科创板" checked /> 科创板</span>
+                <span class="mk"><input type="checkbox" class="bsBd" value="北交所" checked /> 北交所</span>
+              </span>
+            </label>
+            <label class="chk" title="ST 股波动结构不同，看整体分布时建议剔掉"><input type="checkbox" id="bsExcludeSt" checked /> 剔除 ST/退市</label>
+            <label>最多明细
+              <input type="number" id="bsMaxRows" value="6000" min="20" max="6000" step="100"
+                     title="默认取满（全市场约 5200~5600 只）；调小只影响明细表，分布与平均永远按全部样本算" />
+            </label>
+            <button class="btn primary" id="btnBias">统计</button>
+          </div>
+          <ul class="conditions" id="biasConditions"></ul>
+        </div>
+
+        <div class="card" id="biasKpiCard" hidden>
+          <div class="kpi-row" id="biasKpi"></div>
+        </div>
+
+        <div class="card" id="biasChartCard" hidden>
+          <div class="card-head">
+            <h2>乖离度区间分布 <span class="muted" id="biasChartMeta"></span></h2>
+            <span class="muted hint">柱高 = 该区间个股只数；红色为正乖离（价在成本上方），绿色为负</span>
+          </div>
+          <div class="chart" id="biasChart"></div>
+        </div>
+
+        <div class="card" id="biasHistCard" hidden>
+          <div class="card-head">
+            <h2>区间统计 <span class="muted" id="biasHistMeta"></span></h2>
+          </div>
+          <div class="table-wrap">
+            <table id="biasHistTable">
+              <thead>
+                <tr>
+                  <th>区间</th>
+                  <th class="num">只数</th>
+                  <th class="num">占比</th>
+                  <th class="num">成交额(亿)</th>
+                  <th class="bias-share-col">分布</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card" id="biasBoardCard" hidden>
+          <div class="card-head">
+            <h2>板块对比 <span class="muted" id="biasBoardMeta"></span></h2>
+          </div>
+          <div class="table-wrap">
+            <table id="biasBoardTable">
+              <thead>
+                <tr>
+                  <th>板块</th>
+                  <th class="num">样本</th>
+                  <th class="num">平均乖离</th>
+                  <th class="num">中位数</th>
+                  <th class="num">正乖离占比</th>
+                  <th class="num">成交额(亿)</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>个股明细 <span class="muted" id="biasMeta"></span></h2>
+            <div class="row-actions">
+              <span class="muted hint" id="biasSortHint"></span>
+              <button class="btn small" id="biasSortReset" hidden>恢复默认</button>
+              <button class="btn small" id="btnBiasExport">导出 CSV</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table id="biasTable">
+              <thead>
+                <tr>
+                  <th class="sortable" data-sort="code" data-label="代码" title="点击按代码排序">代码</th>
+                  <th class="sortable" data-sort="name" data-label="名称" title="点击按名称排序">名称</th>
+                  <th class="sortable" data-sort="industry_l2" data-label="二级行业" title="点击按二级行业排序">二级行业</th>
+                  <th class="sortable" data-sort="board" data-label="板块" title="点击按板块排序">板块</th>
+                  <th class="num sortable" data-sort="close" data-label="收盘价" title="点击按收盘价排序">收盘价</th>
+                  <th class="num sortable" data-sort="ma" data-label="MA" id="biasMaHead" title="点击按成本均线排序">MA</th>
+                  <th class="num sortable" data-sort="bias" data-label="乖离度" id="biasHead" title="点击按乖离度排序">乖离度</th>
+                  <th class="num sortable" data-sort="pct_window" data-label="窗口涨幅" title="点击按窗口涨幅排序">窗口涨幅</th>
+                  <th class="num sortable" data-sort="amount_yi" data-label="成交额(亿)" title="点击按成交额排序">成交额(亿)</th>
+                  <th class="num sortable" data-sort="float_mcap_yi" data-label="流通市值(亿)" title="点击按流通市值排序">流通市值(亿)</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ 情绪统计（涨停/跌停/炸板/昨涨停溢价） ============ -->
+      <section class="panel" id="panel-sentiment">
+        <div class="card">
+          <div class="filters">
+            <label>统计日
+              <span class="date-field">
+                <input type="date" id="stDate" title="留空＝最新交易日；仅支持交易日" />
+                <button type="button" class="mini" id="stDateLatest" title="清除，回到最新交易日">最新</button>
+              </span>
+            </label>
+            <label>趋势天数
+              <input type="number" id="stDays" value="20" min="5" max="60" step="1"
+                     title="情绪趋势图回看的交易日数（5~60，含统计日）" />
+            </label>
+            <label>板块
+              <span class="mk-group">
+                <span class="mk"><input type="checkbox" class="stBd" value="主板" checked /> 主板</span>
+                <span class="mk"><input type="checkbox" class="stBd" value="创业板" checked /> 创业板</span>
+                <span class="mk"><input type="checkbox" class="stBd" value="科创板" checked /> 科创板</span>
+                <span class="mk"><input type="checkbox" class="stBd" value="北交所" checked /> 北交所</span>
+              </span>
+            </label>
+            <label class="chk" title="默认不剔：全市场情绪口径含 ST / 退市"><input type="checkbox" id="stExcludeSt" /> 剔除 ST/退市</label>
+            <label class="chk" title="本机行情实测 ST 股（含主板）的日内带宽也是 10%，开启 5% 会多算涨停"><input type="checkbox" id="stStLimit" /> ST 按 5% 判定（默认关）</label>
+            <button class="btn primary" id="btnSentiment">统计</button>
+          </div>
+          <ul class="conditions" id="stConditions"></ul>
+        </div>
+
+        <div class="card st-cycle" id="stCycleCard" hidden>
+          <div class="card-head">
+            <h2>情绪周期指数 <span class="muted" id="stCycleMeta"></span></h2>
+            <span class="muted hint">0–100 · 6 项加权 · 越高越热 · 固定刻度经验映射，非涨跌预测</span>
+          </div>
+          <div class="st-cycle-head">
+            <div class="st-cycle-main">
+              <div class="st-cycle-score"><span id="stCycleVal">—</span><small>/ 100</small></div>
+              <div class="st-cycle-phase" id="stCyclePhase">—</div>
+            </div>
+            <div class="st-cycle-info">
+              <div class="st-cycle-desc" id="stCycleDesc"></div>
+              <div class="st-cycle-delta" id="stCycleDelta"></div>
+            </div>
+            <div class="st-cycle-spark-wrap">
+              <div class="st-cycle-spark-title">近 <span id="stCycleSparkN">—</span> 日走势</div>
+              <div class="st-cycle-spark" id="stCycleSpark"></div>
+            </div>
+          </div>
+          <div class="st-gauge" id="stCycleGauge" aria-hidden="true">
+            <span class="st-gauge-band b0"></span>
+            <span class="st-gauge-band b1"></span>
+            <span class="st-gauge-band b2"></span>
+            <span class="st-gauge-band b3"></span>
+            <span class="st-gauge-band b4"></span>
+            <span class="st-gauge-marker" id="stCycleMarker"></span>
+          </div>
+          <div class="st-gauge-labels">
+            <span>冰点 0–20</span><span>退潮 20–40</span><span>分歧 40–60</span><span>发酵 60–80</span><span>高潮 80–100</span>
+          </div>
+          <div class="st-cycle-parts" id="stCycleParts"></div>
+        </div>
+
+        <div class="card" id="stCycleChartCard" hidden>
+          <div class="card-head">
+            <h2>情绪周期走势 <span class="muted" id="stCycleChartMeta"></span></h2>
+            <div class="st-cyc-range" id="stCycleRange" role="group" aria-label="走势回看交易日数">
+              <button type="button" class="st-cyc-btn" data-cdays="60">近 60 日</button>
+              <button type="button" class="st-cyc-btn active" data-cdays="120">近 120 日</button>
+              <button type="button" class="st-cyc-btn" data-cdays="250">近 250 日</button>
+            </div>
+          </div>
+          <div class="st-cyc-legend">
+            <span><i class="phc-0"></i>冰点 0–20</span>
+            <span><i class="phc-1"></i>退潮 20–40</span>
+            <span><i class="phc-2"></i>分歧 40–60</span>
+            <span><i class="phc-3"></i>发酵 60–80</span>
+            <span><i class="phc-4"></i>高潮 80–100</span>
+            <span class="muted">折线按当日所处阶段着色 · 悬停看当日明细</span>
+          </div>
+          <div class="chart st-cyc-chart" id="stCycleChart"></div>
+        </div>
+
+        <div class="card" id="stKpiCard" hidden>
+          <div class="kpi-row st-kpi" id="stKpi"></div>
+        </div>
+
+        <div class="card" id="stTrendCard" hidden>
+          <div class="card-head">
+            <h2>情绪趋势 <span class="muted" id="stTrendMeta"></span></h2>
+            <span class="muted hint">左轴：涨停（红）/ 跌停（绿）/ 炸板（橙）家数 · 内侧右轴：炸板率 · 外侧右轴：昨涨停今收溢价率（%）· 悬停看逐日明细</span>
+          </div>
+          <div class="chart" id="stTrendChart"></div>
+        </div>
+
+        <div class="card" id="stPremCard" hidden>
+          <div class="card-head">
+            <h2>昨日涨停今日表现 <span class="muted" id="stPremMeta"></span></h2>
+            <span class="muted hint">开盘 / 收盘溢价 = 相对昨收的涨跌幅；今日停牌股不进均值、也不进晋级只数</span>
+          </div>
+          <div class="table-wrap st-group-wrap">
+            <table id="stPremGroupTable">
+              <thead>
+                <tr>
+                  <th>分组</th>
+                  <th class="num">昨日涨停</th>
+                  <th class="num">今日有行情</th>
+                  <th class="num">开盘溢价(均)</th>
+                  <th class="num">收盘溢价(均)</th>
+                  <th class="num">收盘溢价(中位)</th>
+                  <th class="num">高开率</th>
+                  <th class="num">红盘率</th>
+                  <th class="num">晋级率</th>
+                  <th class="num">今日跌停</th>
+                  <th class="num">跌超5%</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>昨日涨停明细 · 今日表现 <span class="muted" id="stYdayMeta"></span></h2>
+            <div class="row-actions">
+              <span class="muted hint" id="stYdaySortHint"></span>
+              <button class="btn small" id="stYdaySortReset" hidden>恢复默认</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table id="stYdayTable">
+              <thead>
+                <tr>
+                  <th class="sortable" data-sort="code" data-label="代码" title="点击按代码排序">代码</th>
+                  <th class="sortable" data-sort="name" data-label="名称" title="点击按名称排序">名称</th>
+                  <th class="sortable" data-sort="yday_streak" data-label="昨日连板" title="点击按昨日连板数排序">昨日连板</th>
+                  <th class="sortable" data-sort="yday_seal" data-label="昨日封板" title="点击按昨日封板形态排序">昨日封板</th>
+                  <th class="sortable" data-sort="industry_l2" data-label="二级行业" title="点击按二级行业排序">二级行业</th>
+                  <th class="num sortable" data-sort="yday_close" data-label="昨收" title="点击按昨收排序">昨收</th>
+                  <th class="num sortable" data-sort="today_open" data-label="今开" title="点击按今开排序">今开</th>
+                  <th class="num sortable" data-sort="open_prem" data-label="开盘溢价" title="点击按开盘溢价排序">开盘溢价</th>
+                  <th class="num sortable" data-sort="today_close" data-label="今收" title="点击按今收排序">今收</th>
+                  <th class="num sortable" data-sort="close_prem" data-label="收盘溢价" title="点击按收盘溢价排序">收盘溢价</th>
+                  <th class="sortable" data-sort="today_state" data-label="今日状态" title="点击按今日状态排序">今日状态</th>
+                  <th class="num sortable" data-sort="amount_yi" data-label="成交额(亿)" title="点击按今日成交额排序">成交额(亿)</th>
+                </tr>
+              </thead>
+              <tbody></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card" id="stTopCard" hidden>
+          <div class="card-head">
+            <h2>最高板与涨停板块 <span class="muted" id="stTopMeta"></span></h2>
+            <span class="muted hint">点最高板卡片看 K 线</span>
+          </div>
+          <div class="st-hero" id="stHero"></div>
+          <div class="st-split">
+            <div class="st-block">
+              <h3>二级行业 · 涨停只数 <span class="muted" id="stIndMeta"></span></h3>
+              <div class="table-wrap st-small-wrap">
+                <table id="stIndTable">
+                  <thead>
+                    <tr>
+                      <th>二级行业</th>
+                      <th class="num">涨停</th>
+                      <th class="num">其中连板</th>
+                      <th class="num">占比</th>
+                      <th class="num">成交额(亿)</th>
+                    </tr>
+                  </thead>
+                  <tbody></tbody>
+                </table>
+              </div>
+            </div>
+            <div class="st-block">
+              <h3>概念 · 涨停只数 <span class="muted" id="stCptMeta"></span></h3>
+              <div class="st-chips" id="stCptSummary"></div>
+            </div>
+          </div>
+          <div class="st-bdrow" id="stBoardSummary"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>今日涨停明细 <span class="muted" id="stMeta"></span></h2>
+            <div class="row-actions">
+              <span class="muted hint" id="stSortHint"></span>
+              <button class="btn small" id="stSortReset" hidden>恢复默认</button>
+              <button class="btn small" id="btnStExport">导出 CSV</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table id="stTable">
+              <thead>
+                <tr>
+                  <th class="sortable" data-sort="streak" data-label="连板" title="点击按连板数排序">连板</th>
+                  <th class="sortable" data-sort="code" data-label="代码" title="点击按代码排序">代码</th>
+                  <th class="sortable" data-sort="name" data-label="名称" title="点击按名称排序">名称</th>
+                  <th class="sortable" data-sort="seal" data-label="封板" title="点击按封板形态排序">封板</th>
+                  <th class="sortable" data-sort="industry_l2" data-label="二级行业" title="点击按二级行业排序">二级行业</th>
+                  <th class="sortable" data-sort="concept_n" data-label="概念" title="点击按概念数量排序">概念</th>
+                  <th class="num sortable" data-sort="close" data-label="收盘价" title="点击按收盘价排序">收盘价</th>
+                  <th class="num sortable" data-sort="pct_change" data-label="涨跌幅" title="点击按涨跌幅排序">涨跌幅</th>
+                  <th class="num sortable" data-sort="amount_yi" data-label="成交额(亿)" title="点击按成交额排序">成交额(亿)</th>
+                  <th class="num sortable" data-sort="float_mcap_yi" data-label="流通市值(亿)" title="点击按流通市值排序">流通市值(亿)</th>
+                  <th class="sortable" data-sort="limit_rate" data-label="涨跌幅限制" title="点击按涨跌幅限制排序">涨跌幅限制</th>
                   <th class="sortable" data-sort="board" data-label="板块" title="点击按板块排序">板块</th>
                 </tr>
               </thead>
